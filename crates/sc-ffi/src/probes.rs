@@ -653,35 +653,85 @@ async fn http_probe_once(
     }
 }
 
+fn inspect_http_probe_headers(hdr_bytes: &[u8]) -> (bool, Option<usize>) {
+    let text = String::from_utf8_lossy(hdr_bytes);
+    let mut lines = text.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    // RFC 9112: 1xx, 204 No Content, and 304 Not Modified never carry a message body.
+    if (100..200).contains(&status_code) || status_code == 204 || status_code == 304 {
+        return (true, Some(0));
+    }
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(parsed) = v.trim().parse::<usize>()
+        {
+            content_len = Some(parsed);
+        }
+    }
+    (false, content_len)
+}
+
 async fn read_http_probe_response<S: tokio::io::AsyncRead + Unpin>(
     s: &mut S,
     drain_body: bool,
 ) -> Result<()> {
-    let mut buf = [0u8; 2048];
+    const MAX_PROBE_BODY_BYTES: usize = 1024 * 1024;
+    let mut buf = [0u8; 4096];
     let mut acc = Vec::with_capacity(512);
     let mut headers_done = false;
-    let mut total_read = 0usize;
+    let mut body_bytes = 0usize;
+    let mut expected_body_len: Option<usize> = None;
+
     loop {
         let n = s.read(&mut buf).await?;
         if n == 0 {
-            return if headers_done {
-                Ok(())
-            } else {
-                Err(ScError::Protocol("EOF before HTTP response headers".into()))
-            };
+            if !headers_done {
+                return Err(ScError::Protocol("EOF before HTTP response headers".into()));
+            }
+            if let Some(exp) = expected_body_len {
+                let req_min = exp.min(MAX_PROBE_BODY_BYTES);
+                if body_bytes < req_min {
+                    return Err(ScError::Protocol(format!(
+                        "short body: {body_bytes} of {exp} bytes"
+                    )));
+                }
+            }
+            return Ok(());
         }
-        total_read += n;
         if !headers_done {
             acc.extend_from_slice(&buf[..n]);
+            let hdr_end = acc
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .or_else(|| acc.windows(2).position(|w| w == b"\n\n").map(|p| p + 2));
             if acc.starts_with(b"HTTP/")
-                && (acc.windows(4).any(|w| w == b"\r\n\r\n") || acc.windows(2).any(|w| w == b"\n\n"))
+                && let Some(end_idx) = hdr_end
             {
                 if !drain_body {
                     return Ok(());
                 }
-                headers_done = true;
+                let (zero_body_status, clen) = inspect_http_probe_headers(&acc[..end_idx]);
+                body_bytes = acc.len().saturating_sub(end_idx);
+                expected_body_len = clen;
                 acc.clear();
                 acc.shrink_to_fit();
+                if zero_body_status {
+                    return Ok(());
+                }
+                if let Some(exp) = expected_body_len
+                    && body_bytes >= exp.min(MAX_PROBE_BODY_BYTES)
+                {
+                    return Ok(());
+                }
+                headers_done = true;
             } else if acc.len() > 16_384 {
                 if acc.starts_with(b"HTTP/") {
                     if !drain_body {
@@ -693,9 +743,16 @@ async fn read_http_probe_response<S: tokio::io::AsyncRead + Unpin>(
                     return Err(ScError::Protocol("invalid HTTP response header".into()));
                 }
             }
-        }
-        if headers_done && total_read >= 256 * 1024 {
-            return Ok(());
+        } else {
+            body_bytes = body_bytes.saturating_add(n);
+            if let Some(exp) = expected_body_len
+                && body_bytes >= exp.min(MAX_PROBE_BODY_BYTES)
+            {
+                return Ok(());
+            }
+            if body_bytes >= MAX_PROBE_BODY_BYTES {
+                return Ok(());
+            }
         }
     }
 }
