@@ -132,6 +132,12 @@ pub fn bind_masked_quinn_socket_for_remote(
 
     let std_sock = std::net::UdpSocket::bind(bind_addr).map_err(ScError::Io)?;
     std_sock.set_nonblocking(true).map_err(ScError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        sc_types::protect_socket_for_target(std_sock.as_raw_fd(), Some(remote.ip()))
+            .map_err(ScError::Io)?;
+    }
 
     if let Some(iface) = stream_settings
         .and_then(|s| s.sockopt.as_ref())

@@ -2188,26 +2188,29 @@ impl UdpHopConfig {
             return Some(self.port_ranges[0].0);
         }
         let mut rng = rand::thread_rng();
-        for _ in 0..4 {
-            let mut idx = rng.gen_range(0..self.total_ports);
-            for &(start, end) in &self.port_ranges {
-                let span = (end as u64 - start as u64) + 1;
-                if idx < span {
-                    let chosen = start + idx as u16;
-                    if Some(chosen) != avoid {
-                        return Some(chosen);
-                    }
-                    break;
-                }
-                idx -= span;
-            }
-        }
-        // Fallback deterministic pick
-        let mut idx = rng.gen_range(0..self.total_ports);
+        let avoid_in_ranges = avoid.is_some_and(|ap| {
+            self.port_ranges
+                .iter()
+                .any(|&(start, end)| ap >= start && ap <= end)
+        });
+        let pool = if avoid_in_ranges {
+            self.total_ports - 1
+        } else {
+            self.total_ports
+        };
+        let mut idx = rng.gen_range(0..pool);
         for &(start, end) in &self.port_ranges {
-            let span = (end as u64 - start as u64) + 1;
+            let contains_avoid = avoid.is_some_and(|ap| ap >= start && ap <= end);
+            let span = (end as u64 - start as u64) + 1 - u64::from(contains_avoid);
             if idx < span {
-                return Some(start + idx as u16);
+                let mut chosen = start + idx as u16;
+                if let Some(ap) = avoid
+                    && contains_avoid
+                    && chosen >= ap
+                {
+                    chosen += 1;
+                }
+                return Some(chosen);
             }
             idx -= span;
         }
@@ -2415,6 +2418,14 @@ impl UdpHopSocket {
         };
         let std_sock = std::net::UdpSocket::bind(bind_addr)?;
         std_sock.set_nonblocking(true)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            sc_types::protect_socket_for_target(
+                std_sock.as_raw_fd(),
+                Some(self.canonical_remote.ip()),
+            )?;
+        }
         if let Some(iface) = self.interface.as_deref().filter(|s| !s.is_empty()) {
             crate::bind_udp_to_interface(&std_sock, is_v6, iface)
                 .map_err(|e| io::Error::other(e.to_string()))?;

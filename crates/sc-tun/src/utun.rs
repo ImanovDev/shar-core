@@ -207,21 +207,34 @@ impl<'a> TxToken for FramedTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut framed = vec![0u8; 4 + len];
-        let res = f(&mut framed[4..]);
-        if let Some(&first_ip_byte) = framed.get(4) {
-            let prefix = match first_ip_byte >> 4 {
-                4 => Some(DARWIN_UTUN_AF_INET),
-                6 => Some(DARWIN_UTUN_AF_INET6),
-                _ => None,
-            };
-            if let Some(hdr) = prefix {
-                framed[..4].copy_from_slice(&hdr);
-                *self.tx_bytes = self.tx_bytes.saturating_add(framed.len());
-                self.tx_queue.push_back(framed);
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut framed = vec![0u8; 4 + len];
+            let res = f(&mut framed[4..]);
+            if let Some(&first_ip_byte) = framed.get(4) {
+                let prefix = match first_ip_byte >> 4 {
+                    4 => Some(DARWIN_UTUN_AF_INET),
+                    6 => Some(DARWIN_UTUN_AF_INET6),
+                    _ => None,
+                };
+                if let Some(hdr) = prefix {
+                    framed[..4].copy_from_slice(&hdr);
+                    *self.tx_bytes = self.tx_bytes.saturating_add(framed.len());
+                    self.tx_queue.push_back(framed);
+                }
             }
+            res
         }
-        res
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let mut raw = vec![0u8; len];
+            let res = f(&mut raw);
+            if matches!(raw.first().map(|b| b >> 4), Some(4 | 6)) {
+                *self.tx_bytes = self.tx_bytes.saturating_add(raw.len());
+                self.tx_queue.push_back(raw);
+            }
+            res
+        }
     }
 }
 
@@ -634,9 +647,9 @@ async fn run_utun_event_loop(
                                     break;
                                 }
                                 match guard.try_io(|inner| read_once_fd(inner.get_ref().as_raw_fd(), &mut read_buf)) {
-                                    Ok(Ok(n)) if n > 4 => {
+                                    Ok(Ok(n)) if n >= 20 => {
                                         batch_pkts += 1;
-                                        if let Some(ip_pkt) = strip_darwin_utun_header(&read_buf[..n]) {
+                                        if let Some(ip_pkt) = decode_tun_inbound_frame(&read_buf[..n]) {
                                             handle_incoming_ip_packet(
                                                 ip_pkt,
                                                 epoch,
@@ -1816,6 +1829,28 @@ fn flush_tun_out_nonblocking(
     true
 }
 
+/// Validate a raw Layer-3 IPv4 or IPv6 TUN packet (Linux / Android `IFF_NO_PI` / `VpnService`).
+pub fn decode_raw_ip_frame(frame: &[u8]) -> Option<&[u8]> {
+    let first = *frame.first()?;
+    match first >> 4 {
+        4 if frame.len() >= 20 => Some(frame),
+        6 if frame.len() >= 40 => Some(frame),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_tun_inbound_frame(frame: &[u8]) -> Option<&[u8]> {
+    #[cfg(target_vendor = "apple")]
+    {
+        strip_darwin_utun_header(frame)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        decode_raw_ip_frame(frame)
+    }
+}
+
 /// Strip 4-byte big-endian Darwin `utun` family header (`[0,0,0,2]` IPv4 or `[0,0,0,30]` IPv6).
 pub fn strip_darwin_utun_header(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() <= 4 {
@@ -2009,7 +2044,9 @@ fn skip_ipv6_ext_headers(ip_pkt: &[u8]) -> Option<(u8, usize)> {
     Some((next_hdr, offset))
 }
 
-/// Build a single-allocation Darwin `utun`-framed (`[0,0,0,2]` / `[0,0,0,30]`) IPv4/IPv6 UDP packet.
+/// Build a platform-framed (`[0,0,0,2]` / `[0,0,0,30]` on Darwin `utun`, raw L3 on Linux/Android)
+/// IPv4/IPv6 UDP packet.
+#[cfg(target_vendor = "apple")]
 fn build_framed_udp_ip_packet(
     src: SocketAddr,
     dst: SocketAddr,
@@ -2082,6 +2119,17 @@ fn build_framed_udp_ip_packet(
 }
 
 /// Build a valid RFC 791 / RFC 8200 + RFC 768 checksummed IPv4 or IPv6 UDP packet (without 4-byte utun header).
+#[cfg(not(target_vendor = "apple"))]
+#[inline]
+fn build_framed_udp_ip_packet(
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    ip_id: u16,
+) -> Option<Vec<u8>> {
+    build_udp_ip_packet(src, dst, payload, ip_id)
+}
+
 pub fn build_udp_ip_packet(
     src: SocketAddr,
     dst: SocketAddr,
@@ -2343,5 +2391,41 @@ mod tests {
             "MTU 9000 tun_out_queue must cap at 1 MiB ({} frames), never 22.5 MB",
             out_q.len()
         );
+    }
+
+    #[test]
+    fn test_raw_l3_tun_framing_ipv4_and_ipv6_roundtrip() {
+        let v4_pkt = build_udp_ip_packet(
+            "10.200.0.2:51234".parse().unwrap(),
+            "1.1.1.1:53".parse().unwrap(),
+            b"hello-android-tun",
+            0x1337,
+        )
+        .unwrap();
+        assert!(verify_ipv4_udp_checksums(&v4_pkt));
+        assert_eq!(decode_raw_ip_frame(&v4_pkt), Some(v4_pkt.as_slice()));
+        let (src4, dst4, pay4) = parse_udp_ip_packet(&v4_pkt).unwrap();
+        assert_eq!(src4, "10.200.0.2:51234".parse().unwrap());
+        assert_eq!(dst4, "1.1.1.1:53".parse().unwrap());
+        assert_eq!(pay4, b"hello-android-tun");
+
+        let v6_pkt = build_udp_ip_packet(
+            "[fd00::2]:51234".parse().unwrap(),
+            "[2606:4700:4700::1111]:53".parse().unwrap(),
+            b"hello-android-tun-v6",
+            0,
+        )
+        .unwrap();
+        assert_eq!(decode_raw_ip_frame(&v6_pkt), Some(v6_pkt.as_slice()));
+        let (src6, dst6, pay6) = parse_udp_ip_packet(&v6_pkt).unwrap();
+        assert_eq!(src6, "[fd00::2]:51234".parse().unwrap());
+        assert_eq!(dst6, "[2606:4700:4700::1111]:53".parse().unwrap());
+        assert_eq!(pay6, b"hello-android-tun-v6");
+
+        // Malformed / short / Darwin-prefixed frames must be rejected by decode_raw_ip_frame:
+        assert_eq!(decode_raw_ip_frame(&[]), None);
+        assert_eq!(decode_raw_ip_frame(&[0x45; 19]), None);
+        assert_eq!(decode_raw_ip_frame(&[0x60; 39]), None);
+        assert_eq!(decode_raw_ip_frame(&[0, 0, 0, 2, 0x45, 0, 0, 20]), None);
     }
 }

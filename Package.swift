@@ -16,8 +16,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "SharCore",
-            url: "https://github.com/ImanovDev/shar-core/releases/download/v0.1.0/SharCore.xcframework.zip",
-            checksum: "c66e1ae70a29ae3a898ca2b9d47aeddfb56aae0d5808889b392b63a390eae42c"
+            url: "https://github.com/ImanovDev/shar-core/releases/download/v0.2.0/SharCore.xcframework.zip",
+            checksum: "20768e7c01522684def5d6857df4391fcefc43d99270bb0a5535b8af5d3ba01d"
         ),
         .target(
             name: "SharCoreLink",

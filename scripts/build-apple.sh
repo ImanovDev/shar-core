@@ -53,12 +53,19 @@ cat > "$STAGE/headers/SharCore.h" <<'EOF'
 #ifndef SHAR_CORE_H
 #define SHAR_CORE_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+typedef bool (*sc_protector_fn)(int fd, void *ctx);
+
 char *sc_engine_invoke(const char *request_json);
 void sc_engine_free_str(char *ptr);
+void sc_engine_register_protector(sc_protector_fn cb, void *ctx);
+void sc_engine_set_dns(const char *endpoint);
+void sc_engine_reset_dns(void);
 
 #ifdef __cplusplus
 }

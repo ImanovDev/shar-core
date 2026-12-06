@@ -749,6 +749,44 @@ impl RouterEngine {
         &self.observatory_table
     }
 
+    pub fn balancer_picks(&self, requested_tags: &[String]) -> Vec<(String, Vec<String>, Option<String>)> {
+        let mut out = Vec::new();
+        if requested_tags.is_empty() {
+            let mut keys: Vec<&String> = self.balancers.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(bal) = self.balancers.get(k) {
+                    let targets = bal.pick().into_iter().collect::<Vec<_>>();
+                    let err = if targets.is_empty() {
+                        Some("no available targets".to_string())
+                    } else {
+                        None
+                    };
+                    out.push((k.clone(), targets, err));
+                }
+            }
+        } else {
+            for tag in requested_tags {
+                if let Some(bal) = self.balancers.get(tag) {
+                    let targets = bal.pick().into_iter().collect::<Vec<_>>();
+                    let err = if targets.is_empty() {
+                        Some("no available targets".to_string())
+                    } else {
+                        None
+                    };
+                    out.push((tag.clone(), targets, err));
+                } else {
+                    out.push((
+                        tag.clone(),
+                        Vec::new(),
+                        Some(format!("balancer not found: {tag}")),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     pub fn resolver(&self) -> &Arc<RouterDnsResolver> {
         &self.resolver
     }
@@ -1437,6 +1475,12 @@ impl OutboundHandler for BuiltinFreedomOutbound {
         let sock = tokio::net::UdpSocket::bind(bind_addr)
             .await
             .map_err(ScError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            sc_types::protect_socket_for_target(sock.as_raw_fd(), target.ip())
+                .map_err(ScError::Io)?;
+        }
         Ok(Box::new(BuiltinFreedomDatagram {
             sock_v4: sock,
             resolver: Arc::clone(&self.resolver),

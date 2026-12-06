@@ -1,4 +1,4 @@
-name: Release XCFramework
+name: Release Artifacts
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -26,7 +26,7 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Check if release asset already exists
+      - name: Check if Apple release asset already exists
         id: check_existing
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,28 +54,79 @@ jobs:
           chmod +x ./scripts/build-apple.sh
           SHAR_CORE_ZIP=1 ./scripts/build-apple.sh
 
-      - name: Publish GitHub Release
+      - name: Upload SharCore.xcframework.zip to GitHub Release
         if: steps.check_existing.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           CHECKSUM="$(awk '{print $1}' dist/SharCore.xcframework.zip.sha256)"
-          NOTES=$(cat <<EOF
-          ## SharCore $TAG
-
-          Prebuilt universal Apple \`SharCore.xcframework\` (\`ios-arm64\`, \`ios-arm64-simulator\`, \`macos-arm64_x86_64\`).
-
-          ### Swift Package Manager Checksum
-          \`\`\`
-          $CHECKSUM
-          \`\`\`
-          EOF
-          )
+          NOTES="## SharCore $TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/SharCore.xcframework.zip dist/SharCore.xcframework.zip.sha256 --clobber
           else
             gh release create "$TAG" dist/SharCore.xcframework.zip dist/SharCore.xcframework.zip.sha256 \
               --title "SharCore $TAG" \
-              --notes "$NOTES"
+              --notes "$NOTES (SwiftPM sha256: \`$CHECKSUM\`)"
+          fi
+
+  android-aar:
+    name: Build & Publish SharCore.aar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Check if Android release asset already exists
+        id: check_existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.meta.outputs.tag }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'SharCore.aar'; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "SharCore.aar already attached to ${{ steps.meta.outputs.tag }}, skipping rebuild."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK 21
+        if: steps.check_existing.outputs.exists != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust toolchain & Android targets
+        if: steps.check_existing.outputs.exists != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo registry & build
+        if: steps.check_existing.outputs.exists != 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build SharCore.aar
+        if: steps.check_existing.outputs.exists != 'true'
+        run: |
+          chmod +x ./scripts/build-android.sh
+          ./scripts/build-android.sh
+
+      - name: Upload SharCore.aar to GitHub Release
+        if: steps.check_existing.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/SharCore.aar dist/SharCore.aar.sha256 --clobber
+          else
+            gh release create "$TAG" dist/SharCore.aar dist/SharCore.aar.sha256 \
+              --title "SharCore $TAG" \
+              --notes "## SharCore $TAG"
           fi

@@ -23,8 +23,8 @@ use crate::instance::parse_engine_config;
 
 pub const PING_DELAY_ERROR: i64 = 10_000;
 pub const PING_DELAY_TIMEOUT: i64 = 11_000;
-const MAX_PING_BATCH: usize = 5;
-const MAX_PING_STREAM_ITEMS: usize = 64;
+const MAX_PING_BATCH: usize = 32;
+const MAX_PING_STREAM_ITEMS: usize = 128;
 const MAX_PING_STREAM_JOBS: usize = 4;
 const MAX_PROBE_DIAL_DEPTH: u8 = 4;
 
@@ -51,11 +51,34 @@ pub struct PingBatchItemRequest {
 #[serde(rename_all = "camelCase")]
 pub struct PingBatchRequest {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub configs: Vec<PingBatchItemRequest>,
     #[serde(default)]
     pub timeout: i64,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
+    pub method: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingBatchPollItemResponse {
+    pub done: bool,
+    pub success: bool,
+    pub delay: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingBatchPollResponse {
+    pub results: Vec<PingBatchPollItemResponse>,
+    pub finished: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -603,13 +626,13 @@ async fn http_probe_once(
             .await?;
             tls.write_all(req_bytes.as_bytes()).await?;
             tls.flush().await?;
-            read_until_http_headers(&mut tls).await?;
+            read_http_probe_response(&mut tls, method.eq_ignore_ascii_case("GET")).await?;
             let _ = tls.shutdown().await;
         } else {
             let mut s = raw_stream;
             s.write_all(req_bytes.as_bytes()).await?;
             s.flush().await?;
-            read_until_http_headers(&mut s).await?;
+            read_http_probe_response(&mut s, method.eq_ignore_ascii_case("GET")).await?;
             let _ = s.shutdown().await;
         }
         Ok::<(), ScError>(())
@@ -630,25 +653,49 @@ async fn http_probe_once(
     }
 }
 
-async fn read_until_http_headers<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Result<()> {
-    let mut buf = [0u8; 1024];
+async fn read_http_probe_response<S: tokio::io::AsyncRead + Unpin>(
+    s: &mut S,
+    drain_body: bool,
+) -> Result<()> {
+    let mut buf = [0u8; 2048];
     let mut acc = Vec::with_capacity(512);
+    let mut headers_done = false;
+    let mut total_read = 0usize;
     loop {
         let n = s.read(&mut buf).await?;
         if n == 0 {
-            return Err(ScError::Protocol("EOF before HTTP response headers".into()));
+            return if headers_done {
+                Ok(())
+            } else {
+                Err(ScError::Protocol("EOF before HTTP response headers".into()))
+            };
         }
-        acc.extend_from_slice(&buf[..n]);
-        if acc.starts_with(b"HTTP/")
-            && (acc.windows(4).any(|w| w == b"\r\n\r\n") || acc.windows(2).any(|w| w == b"\n\n"))
-        {
-            return Ok(());
-        }
-        if acc.len() > 16_384 {
-            if acc.starts_with(b"HTTP/") {
-                return Ok(());
+        total_read += n;
+        if !headers_done {
+            acc.extend_from_slice(&buf[..n]);
+            if acc.starts_with(b"HTTP/")
+                && (acc.windows(4).any(|w| w == b"\r\n\r\n") || acc.windows(2).any(|w| w == b"\n\n"))
+            {
+                if !drain_body {
+                    return Ok(());
+                }
+                headers_done = true;
+                acc.clear();
+                acc.shrink_to_fit();
+            } else if acc.len() > 16_384 {
+                if acc.starts_with(b"HTTP/") {
+                    if !drain_body {
+                        return Ok(());
+                    }
+                    headers_done = true;
+                    acc.clear();
+                } else {
+                    return Err(ScError::Protocol("invalid HTTP response header".into()));
+                }
             }
-            return Err(ScError::Protocol("invalid HTTP response header".into()));
+        }
+        if headers_done && total_read >= 256 * 1024 {
+            return Ok(());
         }
     }
 }
@@ -668,10 +715,18 @@ pub fn validate_ping_batch(req: &PingBatchRequest) -> std::result::Result<Url, S
         return Err("ping batch configs are empty".to_string());
     }
     if req.configs.len() > MAX_PING_BATCH {
-        return Err("ping batch contains more than 5 configs".to_string());
+        return Err(format!(
+            "ping batch contains more than {MAX_PING_BATCH} configs"
+        ));
     }
     if req.timeout <= 0 {
         return Err("ping batch timeout must be greater than zero".to_string());
+    }
+    if !req.method.is_empty()
+        && !req.method.eq_ignore_ascii_case("HEAD")
+        && !req.method.eq_ignore_ascii_case("GET")
+    {
+        return Err("ping batch method must be HEAD or GET".to_string());
     }
     validate_probe_url(
         &req.url,
@@ -682,6 +737,11 @@ pub fn validate_ping_batch(req: &PingBatchRequest) -> std::result::Result<Url, S
 pub async fn run_ping_batch(req: PingBatchRequest, url: Url) -> Vec<PingBatchItemResponse> {
     let resolver: Arc<dyn DnsResolver> = Arc::new(SystemDnsResolver);
     let timeout = Duration::from_secs(req.timeout as u64);
+    let http_method: &'static str = if req.method.eq_ignore_ascii_case("GET") {
+        "GET"
+    } else {
+        "HEAD"
+    };
 
     let mut prepared: Vec<Option<ProbeOutboundBundle>> = Vec::with_capacity(req.configs.len());
     let mut results: Vec<PingBatchItemResponse> = Vec::with_capacity(req.configs.len());
@@ -713,7 +773,7 @@ pub async fn run_ping_batch(req: PingBatchRequest, url: Url) -> Vec<PingBatchIte
             let u = url.clone();
             join_set.spawn(async move {
                 let guard = ProbeBundleShutdownGuard(b);
-                let res = http_probe_once(&guard.0.primary, &u, "HEAD", timeout).await;
+                let res = http_probe_once(&guard.0.primary, &u, http_method, timeout).await;
                 drop(guard);
                 (idx, res)
             });
@@ -852,6 +912,114 @@ impl PingStreamRegistry {
         });
 
         Ok(id)
+    }
+
+    pub fn start_batch(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        req: PingBatchRequest,
+    ) -> std::result::Result<(), String> {
+        let job_id = req.id.trim().to_string();
+        if job_id.is_empty() {
+            return Err("pingBatchStart requires non-empty id".into());
+        }
+        if req.configs.is_empty() {
+            return Err("ping batch configs are empty".into());
+        }
+        if req.configs.len() > MAX_PING_STREAM_ITEMS {
+            return Err(format!(
+                "ping batch contains more than {MAX_PING_STREAM_ITEMS} configs"
+            ));
+        }
+        if req.timeout <= 0 || req.timeout > 30 {
+            return Err("ping batch timeout must be within 1...30".into());
+        }
+        let method = if req.method.is_empty() || req.method.eq_ignore_ascii_case("HEAD") {
+            "HEAD".to_string()
+        } else if req.method.eq_ignore_ascii_case("GET") {
+            "GET".to_string()
+        } else {
+            return Err("ping batch method must be HEAD or GET".into());
+        };
+        let url = validate_probe_url(
+            &req.url,
+            "ping batch URL must be an absolute HTTP or HTTPS URL",
+        )?;
+
+        let stream_req = PingStreamStartRequest {
+            configs: req
+                .configs
+                .into_iter()
+                .enumerate()
+                .map(|(idx, c)| PingStreamItemRequest {
+                    xray_json: c.xray_json,
+                    outbound_tag: c.outbound_tag,
+                    group: idx as i64,
+                })
+                .collect(),
+            timeout: req.timeout,
+            url: req.url,
+            method: method.clone(),
+            concurrency: 6,
+        };
+
+        let mut map = self.jobs.lock();
+        self.sweep_expired(&mut map);
+        if let Some(prev) = map.remove(&job_id) {
+            let _ = prev.cancel_tx.send(true);
+        }
+        let running_count = map.values().filter(|j| !j.state.lock().finished).count();
+        if running_count >= MAX_PING_STREAM_JOBS {
+            return Err(format!("too many ping jobs ({running_count})"));
+        }
+
+        let initial_results = (0..stream_req.configs.len())
+            .map(|_| PingStreamItemResult {
+                state: "pending".into(),
+                success: false,
+                delay: 0,
+                error: None,
+            })
+            .collect();
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let job = Arc::new(PingStreamJob {
+            state: Mutex::new(JobInner {
+                results: initial_results,
+                finished: false,
+                finished_at: None,
+                last_poll: Instant::now(),
+                error: None,
+            }),
+            cancel_tx,
+        });
+        map.insert(job_id.clone(), Arc::clone(&job));
+        drop(map);
+
+        let reg = Arc::clone(self);
+        rt.spawn(async move {
+            run_ping_stream_job(reg, job_id, job, cancel_rx, stream_req, url, method).await;
+        });
+        Ok(())
+    }
+
+    pub fn poll_batch(&self, id: &str) -> std::result::Result<PingBatchPollResponse, String> {
+        let snap = self.poll(id)?;
+        let items = snap
+            .results
+            .into_iter()
+            .map(|r| PingBatchPollItemResponse {
+                done: r.state != "pending",
+                success: r.success,
+                delay: r.delay,
+                error: r.error,
+            })
+            .collect();
+        Ok(PingBatchPollResponse {
+            results: items,
+            finished: snap.finished,
+            error: snap.error,
+        })
     }
 
     pub fn poll(&self, id: &str) -> std::result::Result<PingStreamPollResponse, String> {

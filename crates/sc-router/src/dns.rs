@@ -964,15 +964,21 @@ impl RouterDnsResolver {
         let sock_addr = if let Ok(ip) = host.parse::<IpAddr>() {
             SocketAddr::new(ip, port)
         } else {
-            tokio::net::lookup_host((host, port))
-                .await
-                .map_err(ScError::Io)?
-                .next()
-                .ok_or_else(|| ScError::Dns(format!("cannot bootstrap DNS host {host}")))?
+            let ips = sc_types::SystemDnsResolver.resolve(host).await?;
+            SocketAddr::new(ips[0], port)
         };
-        let tcp = tokio::net::TcpStream::connect(sock_addr)
-            .await
-            .map_err(ScError::Io)?;
+        let tcp_sock = if sock_addr.is_ipv6() {
+            tokio::net::TcpSocket::new_v6().map_err(ScError::Io)?
+        } else {
+            tokio::net::TcpSocket::new_v4().map_err(ScError::Io)?
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            sc_types::protect_socket_for_target(tcp_sock.as_raw_fd(), Some(sock_addr.ip()))
+                .map_err(ScError::Io)?;
+        }
+        let tcp = tcp_sock.connect(sock_addr).await.map_err(ScError::Io)?;
         let _ = tcp.set_nodelay(true);
         Ok(box_io_stream(tcp))
     }
@@ -1317,11 +1323,8 @@ impl RouterDnsResolver {
         let remote = if let Ok(ip) = host.parse::<IpAddr>() {
             SocketAddr::new(ip, port)
         } else {
-            tokio::net::lookup_host((host, port))
-                .await
-                .map_err(ScError::Io)?
-                .next()
-                .ok_or_else(|| ScError::Dns(format!("cannot resolve UDP DNS server {host}")))?
+            let ips = sc_types::SystemDnsResolver.resolve(host).await?;
+            SocketAddr::new(ips[0], port)
         };
         let bind_addr = if remote.is_ipv6() {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
@@ -1331,6 +1334,12 @@ impl RouterDnsResolver {
         let sock = tokio::net::UdpSocket::bind(bind_addr)
             .await
             .map_err(ScError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            sc_types::protect_socket_for_target(sock.as_raw_fd(), Some(remote.ip()))
+                .map_err(ScError::Io)?;
+        }
         sock.connect(remote).await.map_err(ScError::Io)?;
 
         let txid: u16 = rand::thread_rng().r#gen();
@@ -1441,9 +1450,8 @@ impl RouterDnsResolver {
         }
 
         if (q.qtype == QTYPE_A || q.qtype == QTYPE_AAAA) && !q.qname.is_empty() {
-            match tokio::net::lookup_host((q.qname.as_str(), 0)).await {
-                Ok(addrs) => {
-                    let all_ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).collect();
+            match sc_types::SystemDnsResolver.resolve(&q.qname).await {
+                Ok(all_ips) => {
                     let filtered = filter_ips_for_qtype(&all_ips, q.qtype);
                     return Ok(build_dns_response(wire_query, q, 0, None, &filtered, 60));
                 }

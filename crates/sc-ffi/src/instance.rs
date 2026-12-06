@@ -13,13 +13,37 @@ use sc_types::{DnsResolver, OutboundHandler, SystemDnsResolver};
 use parking_lot::Mutex;
 use serde::Serialize;
 
-/// Shared lock-free / fine-grained state of the running managed instance exposed to `shedConns`
-/// and `runtimeStats` without taking `core_mu`.
+/// Shared lock-free / fine-grained state of the running managed instance exposed to `shedConns`,
+/// `runtimeStats`, `trafficStats`, and `balancerStatus` without taking `core_mu`.
 pub struct SharedInstanceState {
     pub dns_resolver: Arc<RouterDnsResolver>,
     pub router: Arc<RouterEngine>,
     pub ordered_outbounds: Vec<Arc<dyn OutboundHandler>>,
     pub inbounds: Mutex<Vec<InboundServerHandle>>,
+    pub traffic_baseline: Mutex<HashMap<String, (u64, u64)>>,
+}
+
+#[derive(Serialize)]
+pub struct OutboundUpDown {
+    pub up: u64,
+    pub down: u64,
+}
+
+#[derive(Serialize)]
+pub struct BalancerTargetsEntry {
+    pub tag: String,
+    pub targets: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservationEntry {
+    pub tag: String,
+    pub alive: bool,
+    pub delay: i64,
+    pub last_seen: i64,
 }
 
 impl SharedInstanceState {
@@ -33,6 +57,67 @@ impl SharedInstanceState {
     pub fn active_udp_flows(&self) -> usize {
         let g = self.inbounds.lock();
         g.iter().map(|inb| inb.active_udp_flows()).sum()
+    }
+
+    pub fn collect_traffic_map(&self, reset: bool) -> HashMap<String, OutboundUpDown> {
+        let mut baseline = self.traffic_baseline.lock();
+        let mut out = HashMap::new();
+        for ob in &self.ordered_outbounds {
+            let tag = ob.tag();
+            if tag.is_empty() {
+                continue;
+            }
+            let tel = ob.telemetry();
+            let cur_up = tel.uplink.load(Ordering::Relaxed);
+            let cur_down = tel.downlink.load(Ordering::Relaxed);
+            let (prev_up, prev_down) = baseline.get(tag).copied().unwrap_or((0, 0));
+            let delta_up = cur_up.saturating_sub(prev_up);
+            let delta_down = cur_down.saturating_sub(prev_down);
+            if reset {
+                baseline.insert(tag.to_string(), (cur_up, cur_down));
+            }
+            out.insert(
+                tag.to_string(),
+                OutboundUpDown {
+                    up: delta_up,
+                    down: delta_down,
+                },
+            );
+        }
+        out
+    }
+
+    pub fn collect_balancer_status(&self, tags: &[String]) -> (Vec<BalancerTargetsEntry>, Vec<ObservationEntry>) {
+        let balancers = self
+            .router
+            .balancer_picks(tags)
+            .into_iter()
+            .map(|(tag, targets, error)| BalancerTargetsEntry {
+                tag,
+                targets,
+                error,
+            })
+            .collect();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let observations = self
+            .router
+            .observatory_table()
+            .all_snapshots()
+            .into_iter()
+            .map(|(tag, obs)| {
+                let age_secs = obs.updated_at.elapsed().as_secs() as i64;
+                ObservationEntry {
+                    tag,
+                    alive: obs.alive,
+                    delay: obs.delay_ms as i64,
+                    last_seen: now_unix.saturating_sub(age_secs),
+                }
+            })
+            .collect();
+        (balancers, observations)
     }
 }
 
@@ -214,6 +299,7 @@ pub async fn start_managed_instance(
         router: prepared.router,
         ordered_outbounds: prepared.ordered_outbounds.clone(),
         inbounds: Mutex::new(started_inbounds),
+        traffic_baseline: Mutex::new(HashMap::new()),
     });
 
     Ok(ManagedInstance {

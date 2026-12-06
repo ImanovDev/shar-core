@@ -349,6 +349,12 @@ impl DnsOutboundInner {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
             };
             let sock = UdpSocket::bind(bind_addr).await.map_err(ScError::Io)?;
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                sc_types::protect_socket_for_target(sock.as_raw_fd(), Some(remote.ip()))
+                    .map_err(ScError::Io)?;
+            }
             sock.send_to(query, remote).await.map_err(ScError::Io)?;
             let mut buf = vec![0u8; 4096];
             let (n, _) = sock.recv_from(&mut buf).await.map_err(ScError::Io)?;

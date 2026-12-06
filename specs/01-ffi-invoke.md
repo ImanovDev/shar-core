@@ -7,10 +7,15 @@ This specification defines the exact wire protocol, FFI boundary, concurrency mo
 ## 1. FFI Entry Point & Size Limits
 
 ### 1.1 Entry Symbols
-- **Logical Entry Point (Swift)**: `LibXrayInvoke(requestJSON: String) -> String` (called via `XrayCore(invoke: { LibXrayInvoke($0) })` in host applications and `PacketTunnel`).
-- **C ABI (`cgo_bridge/main.go`)**:
-  - `CGoInvoke(requestJSON *C.char) *C.char` — takes a UTF-8 NUL-terminated JSON string and returns a heap-allocated NUL-terminated UTF-8 JSON string.
-  - `CGoFree(value *C.char)` — frees the string returned by `CGoInvoke`.
+- **C ABI (`SharCore.h`, Apple & POSIX)**:
+  - `char *sc_engine_invoke(const char *request_json)` — takes a UTF-8 NUL-terminated JSON string and returns a heap-allocated NUL-terminated UTF-8 JSON string.
+  - `void sc_engine_free_str(char *ptr)` — frees the string returned by `sc_engine_invoke`.
+  - `void sc_engine_register_protector(bool (*cb)(int fd, void *ctx), void *ctx)` — optional global outbound socket protector (`cb == NULL` clears).
+  - `void sc_engine_set_dns(const char *endpoint)` / `void sc_engine_reset_dns(void)` — optional comma-separated physical bootstrap DNS servers queried over protected sockets.
+- **Android JNI (`SharCore.aar`, `dev.imanov.sharcore.SharCore`)**:
+  - `SharCore.invoke(String requestJson) -> String`
+  - `SharCore.registerProtector(SocketProtector protector)` / `SharCore.clearProtector()` (`boolean protectFd(int fd)` — wired to `android.net.VpnService#protect(int)`)
+  - `SharCore.setDns(String endpoint)` / `SharCore.resetDns()`
 
 ### 1.2 JSON Size Limits (`invoke.go`)
 - `maxInvokeJSONSizeMiB = 16`
@@ -669,11 +674,22 @@ Xray configuration JSON accepts a root `"env"` object (`map[string]string`). Bef
 |---|---|---|
 | `"xray.location.asset"` | Directory path string | Directory containing `geoip.dat` / `geosite.dat`. Swift omits this key when the directory string is empty (to avoid relative CWD lookup). |
 | `"xray.location.cert"` | Directory path string | Directory containing TLS CA certificates. Set to the same directory as `xray.location.asset` by `injectingAssetLocation` when non-empty. |
-| `"xray.tun.fd"` | Decimal integer string (e.g. `"17"`) | File descriptor of the `utun` interface passed by Apple `NetworkExtension` (`PacketTunnel` in `xrayTun` mode).<br>**`dupfd` ownership contract (`xray-core/proxy/tun/tun_darwin.go`)**:<br>1. Parse integer fd from `xray.tun.fd` (fallback `XRAY_TUN_FD`).<br>2. Duplicate via `fcntl(providedFd, F_DUPFD_CLOEXEC, 0)`.<br>3. Set non-blocking (`O_NONBLOCK`) on the **duplicated** fd (on error, close only the duplicate).<br>4. Wrap only the duplicate for TUN I/O and close **only the duplicate** when the TUN inbound/instance stops (`ownsFd: false`). The original `providedFd` remains owned and open by `NetworkExtension`. |
+| `"xray.tun.fd"` | Decimal integer string (e.g. `"17"`) | File descriptor of the TUN interface passed by Apple `NetworkExtension` (`utun` with 4-byte `[0,0,0,2]`/`[0,0,0,30]` family header on `target_vendor = "apple"`) or Android `VpnService` / Linux `IFF_NO_PI` (raw Layer-3 IPv4/IPv6 packets on non-Apple targets).<br>**`dupfd` ownership contract**:<br>1. Parse integer fd from `xray.tun.fd` (fallback `XRAY_TUN_FD`).<br>2. Duplicate via `fcntl(providedFd, F_DUPFD_CLOEXEC, 0)`.<br>3. Set non-blocking (`O_NONBLOCK`) on the **duplicated** fd (on error, close only the duplicate).<br>4. Wrap only the duplicate for TUN I/O and close **only the duplicate** when the TUN inbound/instance stops (`ownsFd: false`). The original `providedFd` remains owned by the host (`NetworkExtension` or `ParcelFileDescriptor`). |
 
 ---
 
-## 7. Additional Methods in `libXray` `Invoke` Router
+## 7. Cross-Platform Extensions (`apiVersion: 3`)
+
+In addition to `queryStats` (cumulative totals), `sc-ffi` implements the Android `apiVersion: 3` extensions without locking `coreServerMu`:
+- `trafficStats`: `{ "reset"?: bool }` -> `{ "running": bool, "outbounds": { "<tag>": { "up": u64, "down": u64 } } | null }` (returns per-tag byte deltas since the previous `reset: true` call while keeping `queryStats` cumulative).
+- `balancerStatus`: `{ "tags"?: string[] }` -> `{ "balancers": [{ "tag": string, "targets": string[], "error"?: string }], "observations": [{ "tag": string, "alive": bool, "delay": int64, "lastSeen": int64 }] }`.
+- `pingBatch`: supports optional `"method": "HEAD" | "GET"` (`"HEAD"` default; `"GET"` drains up to 64 KiB of response body).
+- `pingBatchStart` / `pingBatchPoll`: caller-supplied `"id"` wrapper around `PingStreamRegistry` returning `{ "finished": bool, "results": [{ "done": bool, "success": bool, "delay": int64, "error"?: string }] }`.
+- `runtimeStats` resident memory: uses `task_info(MACH_TASK_BASIC_INFO)` (`phys_footprint` / `resident_size`) on Apple platforms and `/proc/self/statm` (`VmRSS`) on Linux/Android.
+
+---
+
+## 8. Additional Methods in Upstream `libXray` `Invoke` Router
 
 For completeness, `invoke.go` / `invoke_model.go` also define these non-tunnel utility methods under `apiVersion: 3`:
 - `decodeSubscriptionText`: `{ "text"?: string, "age"?: { "secretKey"?: string } }` -> `{ "text": string }`

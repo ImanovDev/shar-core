@@ -1987,10 +1987,22 @@ impl ShadowsocksOutbound {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
             };
             match UdpSocket::bind(bind_addr).await {
-                Ok(sock) => match sock.connect(remote).await {
-                    Ok(()) => return Ok(sock),
-                    Err(e) => last_err = Some(ScError::Io(e)),
-                },
+                Ok(sock) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+                        if let Err(e) =
+                            sc_types::protect_socket_for_target(sock.as_raw_fd(), Some(remote.ip()))
+                        {
+                            last_err = Some(ScError::Io(e));
+                            continue;
+                        }
+                    }
+                    match sock.connect(remote).await {
+                        Ok(()) => return Ok(sock),
+                        Err(e) => last_err = Some(ScError::Io(e)),
+                    }
+                }
                 Err(e) => last_err = Some(ScError::Io(e)),
             }
         }

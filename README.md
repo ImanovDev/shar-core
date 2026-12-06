@@ -1,8 +1,8 @@
 # SharCore
 
-Modular, ultra-low-memory Rust proxy & `utun` network engine for VPN clients, implementing an Xray-compatible JSON configuration pipeline (`v26.11.9` wire baseline) and a panic-safe `Invoke` (`apiVersion = 3`) C ABI.
+Modular, ultra-low-memory Rust proxy & userspace TUN network engine for Apple (`iOS`, `iPadOS`, `macOS`) and `Android` VPN clients, implementing an Xray-compatible JSON configuration pipeline (`v26.11.9` wire baseline) and a panic-safe `Invoke` (`apiVersion = 3`) C & JNI ABI.
 
-Designed from the ground up for constrained mobile sandboxes such as Apple's `NEPacketTunnelProvider` (~4–7 MB physical memory footprint under heavy multi-stream traffic, well inside iOS's 49 MB Jetsam ceiling) without Go runtime overhead or `tun2socks` bridges.
+Designed from the ground up for constrained mobile sandboxes — Apple's `NEPacketTunnelProvider` (~4–7 MB physical memory footprint under heavy multi-stream traffic, well inside iOS's 49 MB Jetsam ceiling) and Android's `VpnService` (16 KB ELF page-aligned `SharCore.aar` with built-in `protect(fd)` socket exemption and protected bootstrap DNS) — without Go runtime overhead or external `tun2socks` bridges.
 
 ---
 
@@ -26,11 +26,11 @@ Designed from the ground up for constrained mobile sandboxes such as Apple's `NE
   - Parallel HTTP/2 RFC 8484 DoH + `singleflight` deduplication, `dns.hosts` static & CNAME overrides (including SafeSearch VIP synthesis and `TYPE 65` HTTPS/SVCB suppression), zero-leak tunnel routing
   - Load balancers (`random`, `roundRobin`, `leastPing`, `leastLoad`) with `observatory` and `burstObservatory` background probes
 - **Direct Userspace Tunnel (`sc-tun`)**:
-  - `smoltcp` IPv4/IPv6 TCP/IP stack directly over Darwin `utun` (`env.xray.tun.fd`) with two-tier socket buffers, `4 MiB` global queue budget, and 64-flow Full-Cone UDP NAT
+  - `smoltcp` IPv4/IPv6 TCP/IP stack directly over Darwin `utun` (`[0,0,0,2]`/`[0,0,0,30]` family header) and Linux/Android `VpnService` (`IFF_NO_PI` raw Layer-3 `env.xray.tun.fd`) with two-tier socket buffers, `4 MiB` global queue budget, and 64-flow Full-Cone UDP NAT
   - Local `SOCKS5` (RFC 1928/1929 + `UDP ASSOCIATE`), `HTTP CONNECT`, and `mixed` inbound servers
-- **Neutral C ABI (`sc-ffi`)**:
-  - Two exported C functions: `sc_engine_invoke` and `sc_engine_free_str`, protected by `catch_unwind`
-  - Full `Invoke` `apiVersion = 3` JSON contract (`runXray`, `stopXray`, `getXrayState`, `xrayVersion`, `testXray`, `getFreePorts`, `queryStats`, `queryBlocked`, `pingBatch`, `pingStreamStart`/`Poll`/`Cancel`, `healthSnapshot`/`Wait`, `runtimeStats`, `shedConns` with `malloc_zone_pressure_relief`)
+- **Neutral C & Android JNI ABI (`sc-ffi`)**:
+  - Exported C ABI (`sc_engine_invoke`, `sc_engine_free_str`, `sc_engine_register_protector`, `sc_engine_set_dns`, `sc_engine_reset_dns`) and Android JNI (`dev.imanov.sharcore.SharCore`, `SocketProtector`), all guarded by `catch_unwind`
+  - Full `Invoke` `apiVersion = 3` JSON contract (`runXray`, `stopXray`, `getXrayState`, `xrayVersion`, `testXray`, `getFreePorts`, `queryStats`, `trafficStats`, `queryBlocked`, `balancerStatus`, `pingBatch`, `pingBatchStart`/`Poll`, `pingStreamStart`/`Poll`/`Cancel`, `healthSnapshot`/`Wait`, `runtimeStats`, `shedConns`)
 
 ---
 
@@ -57,7 +57,7 @@ Add `https://github.com/ImanovDev/shar-core` in Xcode (**File → Add Package De
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ImanovDev/shar-core.git", from: "0.1.0")
+    .package(url: "https://github.com/ImanovDev/shar-core.git", from: "0.2.0")
 ]
 ```
 
@@ -117,6 +117,54 @@ See [`specs/01-ffi-invoke.md`](specs/01-ffi-invoke.md) for the complete method a
 
 ---
 
+## Quick Start (Android / Kotlin)
+
+### Option 1: Prebuilt `SharCore.aar`
+
+Download `SharCore.aar` from [GitHub Releases](https://github.com/ImanovDev/shar-core/releases) (`arm64-v8a` + `armeabi-v7a`, 16 KB ELF page-aligned for Android 15+ / Google Play, standalone static C++ runtime with consumer R8 rules) and add it to your module:
+
+```kotlin
+dependencies {
+    implementation(files("libs/SharCore.aar"))
+}
+```
+
+### Option 2: Build `SharCore.aar` from Source
+
+Prerequisites: `rustup` (`aarch64-linux-android`, `armv7-linux-androideabi`), Android NDK r26+, JDK 11+, and `cmake`.
+
+```bash
+# Release AAR (arm64-v8a + armeabi-v7a) -> dist/SharCore.aar
+./scripts/build-android.sh
+
+# Include x86_64 Android Emulator slice
+SHAR_CORE_ABIS=all ./scripts/build-android.sh
+```
+
+### Calling from Kotlin (`VpnService`)
+
+```kotlin
+import android.net.VpnService
+import dev.imanov.sharcore.SharCore
+
+// Inside VpnService before starting the tunnel:
+SharCore.registerProtector { fd -> protect(fd) }
+SharCore.setDns("1.1.1.1:53,8.8.8.8:53")
+
+val tunPfd = Builder()
+    .setMtu(1500)
+    .addAddress("10.200.0.2", 30)
+    .addRoute("0.0.0.0", 0)
+    .addDnsServer("1.1.1.1")
+    .establish() ?: error("VPN permission not granted")
+
+// Pass tunPfd.fd via root "env": { "xray.tun.fd": "${tunPfd.fd}" } in xrayJson
+// (SharCore duplicates the fd with F_DUPFD_CLOEXEC and leaves tunPfd owned by VpnService)
+val replyJson = SharCore.invoke(requestJson)
+```
+
+---
+
 ## Testing & Upstream Diffing
 
 ```bash
@@ -137,8 +185,8 @@ python3 scripts/libxray-diff.py --from v26.11.9 --to latest
 **SharCore** — универсальное модульное сетевое ядро для VPN-клиентов на Rust, совместимое по JSON-конфигурации и контракту вызовов `Invoke` (`apiVersion = 3`) с экосистемой `Xray-core` / `libXray` (база протоколов — `v26.11.9`).
 
 - **Никаких зашитых клиентских списков**: ядро не содержит встроенных доменных баз или продуктовой логики конкретного приложения; стандартные `geoip.dat`, `geosite.dat` и любые внешние базы (`ext:<файл>.dat:<тег>`) подключаются динамически через `env.xray.location.asset`.
-- **Память под лимит Network Extension на iOS (49 МБ)**: встроенный стек `smoltcp` читает `utun` напрямую по файловому дескриптору `env.xray.tun.fd` без `tun2socks` и Go-рантайма (рабочий расход — ~4–7 МБ, размер Mach-O расширения — ~13 МБ).
-- **Сборка и подключение**: готовый `SharCore.xcframework.zip` публикуется в GitHub Releases при выпуске тега `v*` (подключается через Swift Package Manager), либо собирается локально из исходников скриптом `./scripts/build-apple.sh` с возможностью задать собственный `SHAR_CORE_BUNDLE_ID`.
+- **Память и прямой туннель (`Apple` и `Android`)**: встроенный стек `smoltcp` читает `utun` на iOS/macOS и сырой Layer-3 `tun_fd` `VpnService` на Android напрямую по файловому дескриптору `env.xray.tun.fd` без `tun2socks` и Go-рантайма (рабочий расход — ~4–7 МБ под лимит 49 МБ Network Extension на iOS; на Android — `protect(fd)` для всех исходящих TCP/UDP-сокетов, защищённый bootstrap-DNS и выравнивание сегментов ELF по 16 КБ под Android 15+).
+- **Сборка и подключение**: готовые `SharCore.xcframework.zip` (SwiftPM / Xcode) и `SharCore.aar` (`arm64-v8a`, `armeabi-v7a`) публикуются в GitHub Releases при выпуске тега `v*`, либо собираются локально скриптами `./scripts/build-apple.sh` и `./scripts/build-android.sh`.
 
 ---
 

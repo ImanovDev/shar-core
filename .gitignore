@@ -6,6 +6,7 @@
 *.xcframework
 *.xcframework/
 *.xcframework.zip
+*.aar
 *.sha256
 .DS_Store
 *.swp

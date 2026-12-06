@@ -4,6 +4,8 @@
 pub mod health;
 pub mod instance;
 pub mod probes;
+#[cfg(target_os = "android")]
+pub mod android_jni;
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -48,9 +50,9 @@ struct EngineGlobals {
 fn globals() -> std::result::Result<&'static EngineGlobals, &'static str> {
     static GLOBALS: OnceLock<std::result::Result<EngineGlobals, String>> = OnceLock::new();
     let res = GLOBALS.get_or_init(|| {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let worker_threads = 2;
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let worker_threads = 4;
 
         #[cfg(debug_assertions)]
@@ -141,6 +143,20 @@ struct ShedConnsPayload {
     keep: i64,
     #[serde(default)]
     orphans: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrafficStatsPayload {
+    #[serde(default)]
+    reset: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BalancerStatusPayload {
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 fn ok_response(data: Value) -> String {
@@ -243,6 +259,58 @@ pub unsafe extern "C" fn sc_engine_free_str(ptr: *mut c_char) {
             }
         }
     }));
+}
+
+/// Optional C callback type for socket protection (e.g. Android `VpnService.protect(fd)`).
+pub type CProtectorFn = unsafe extern "C" fn(fd: libc::c_int, ctx: *mut libc::c_void) -> bool;
+
+struct SendSyncCtx(*mut libc::c_void);
+unsafe impl Send for SendSyncCtx {}
+unsafe impl Sync for SendSyncCtx {}
+
+/// Register or clear a C socket protector callback (`cb == None` clears the protector).
+///
+/// # Safety
+/// If `cb` is `Some`, `ctx` must remain valid and thread-safe for concurrent invocations until
+/// `sc_engine_register_protector(None, ...)` is called.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sc_engine_register_protector(
+    cb: Option<CProtectorFn>,
+    ctx: *mut libc::c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| match cb {
+        Some(func) => {
+            let wrapped = SendSyncCtx(ctx);
+            sc_types::set_socket_protector(Some(Arc::new(move |fd: i32| {
+                let c = &wrapped;
+                unsafe { func(fd, c.0) }
+            })));
+        }
+        None => sc_types::set_socket_protector(None),
+    }));
+}
+
+/// Configure one or more physical bootstrap DNS servers (e.g. `"8.8.8.8:53"`).
+///
+/// # Safety
+/// `endpoint` must be either null (clears DNS) or a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sc_engine_set_dns(endpoint: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if endpoint.is_null() {
+            sc_types::reset_bootstrap_dns();
+        } else if let Ok(s) = unsafe { CStr::from_ptr(endpoint) }.to_str() {
+            sc_types::set_bootstrap_dns(Some(s));
+        }
+    }));
+}
+
+/// Clear any custom physical bootstrap DNS servers previously set via [`sc_engine_set_dns`].
+#[unsafe(no_mangle)]
+pub extern "C" fn sc_engine_reset_dns() {
+    let _ = catch_unwind(|| {
+        sc_types::reset_bootstrap_dns();
+    });
 }
 
 pub fn dispatch_json(req_str: &str) -> String {
@@ -407,6 +475,59 @@ pub fn dispatch_json(req_str: &str) -> String {
             ok_response(json!({ "outbounds": outbounds }))
         }
 
+        "trafficStats" => {
+            let payload: TrafficStatsPayload = match decode_payload(&env.payload) {
+                Ok(p) => p,
+                Err(e) => return err_response(e),
+            };
+            if let Some(shared) = g.active_instance.read().clone() {
+                let map = shared.collect_traffic_map(payload.reset);
+                ok_response(json!({ "running": true, "outbounds": map }))
+            } else {
+                ok_response(json!({ "running": false, "outbounds": Value::Null }))
+            }
+        }
+
+        "balancerStatus" => {
+            let payload: BalancerStatusPayload = match decode_payload(&env.payload) {
+                Ok(p) => p,
+                Err(e) => return err_response(e),
+            };
+            let Some(shared) = g.active_instance.read().clone() else {
+                return err_response("xray is not running");
+            };
+            let (balancers, observations) = shared.collect_balancer_status(&payload.tags);
+            ok_response(json!({
+                "balancers": balancers,
+                "observations": observations,
+            }))
+        }
+
+        "pingBatchStart" => {
+            let req: PingBatchRequest = match serde_json::from_str(env.payload.get()) {
+                Ok(r) => r,
+                Err(e) => return err_response(format!("invalid pingBatchStart payload: {e}")),
+            };
+            match g.ping_streams.start_batch(g.runtime.handle(), req) {
+                Ok(()) => ok_response(json!({})),
+                Err(e) => err_response(e),
+            }
+        }
+
+        "pingBatchPoll" => {
+            let req: PingStreamIdRequest = match decode_payload(&env.payload) {
+                Ok(r) => r,
+                Err(e) => return err_response(e),
+            };
+            match g.ping_streams.poll_batch(&req.id) {
+                Ok(snap) => match serde_json::to_value(snap) {
+                    Ok(v) => ok_response(v),
+                    Err(e) => err_response(e.to_string()),
+                },
+                Err(e) => err_response(e),
+            }
+        }
+
         "pingBatch" => {
             let req: PingBatchRequest = match serde_json::from_str(env.payload.get()) {
                 Ok(r) => r,
@@ -505,9 +626,9 @@ pub fn dispatch_json(req_str: &str) -> String {
                 (false, -1_i64, -1_i64, -1_i64, 0usize)
             };
 
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             let worker_count = 2_i64;
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             let worker_count = 4_i64;
             let stack_bytes = (worker_count as u64) * 512 * 1024;
 
@@ -683,7 +804,21 @@ fn current_resident_bytes() -> u64 {
     }
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn current_resident_bytes() -> u64 {
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(rss_pages_str) = statm.split_whitespace().nth(1)
+        && let Ok(rss_pages) = rss_pages_str.parse::<u64>()
+    {
+        let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_sz > 0 {
+            return rss_pages.saturating_mul(page_sz as u64);
+        }
+    }
+    0
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
 fn current_resident_bytes() -> u64 {
     0
 }

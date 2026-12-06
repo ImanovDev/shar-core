@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -236,6 +235,13 @@ async fn connect_single_addr(
         SocketAddr::V6(_) => TcpSocket::new_v6().map_err(ScError::Io)?,
     };
 
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        sc_types::protect_socket_for_target(socket.as_raw_fd(), Some(remote.ip()))
+            .map_err(ScError::Io)?;
+    }
+
     if let Some(iface_name) = iface {
         bind_socket_to_interface(&socket, remote.is_ipv6(), iface_name)?;
     }
@@ -258,7 +264,7 @@ fn bind_socket_to_interface(socket: &TcpSocket, is_v6: bool, iface_name: &str) -
         .map_err(|_| ScError::Config(format!("invalid interface name: {iface_name}")))?;
     let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
     if idx == 0 {
-        return Err(ScError::Io(io::Error::last_os_error()));
+        return Err(ScError::Io(std::io::Error::last_os_error()));
     }
     let rc = unsafe {
         if is_v6 {
@@ -280,7 +286,7 @@ fn bind_socket_to_interface(socket: &TcpSocket, is_v6: bool, iface_name: &str) -
         }
     };
     if rc != 0 {
-        return Err(ScError::Io(io::Error::last_os_error()));
+        return Err(ScError::Io(std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -298,6 +304,11 @@ pub fn bind_udp_socket_with_sockopt(
 ) -> Result<tokio::net::UdpSocket> {
     let std_sock = std::net::UdpSocket::bind(bind_addr).map_err(ScError::Io)?;
     std_sock.set_nonblocking(true).map_err(ScError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        sc_types::protect_socket_fd(std_sock.as_raw_fd()).map_err(ScError::Io)?;
+    }
     if let Some(iface) = sockopt
         .and_then(|so| so.interface.as_deref())
         .map(str::trim)
@@ -311,7 +322,7 @@ pub fn bind_udp_socket_with_sockopt(
                 .map_err(|_| ScError::Config(format!("invalid interface name: {iface}")))?;
             let idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
             if idx == 0 {
-                return Err(ScError::Io(io::Error::last_os_error()));
+                return Err(ScError::Io(std::io::Error::last_os_error()));
             }
             let rc = unsafe {
                 if bind_addr.is_ipv6() {
@@ -333,7 +344,7 @@ pub fn bind_udp_socket_with_sockopt(
                 }
             };
             if rc != 0 {
-                return Err(ScError::Io(io::Error::last_os_error()));
+                return Err(ScError::Io(std::io::Error::last_os_error()));
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]

@@ -1040,7 +1040,8 @@ fn test_ffi_health_snapshot_stays_ok_after_close_notify_and_five_seconds_quiet()
             "protocol": "socks",
             "listen": "127.0.0.1",
             "port": socks_port,
-            "settings": { "auth": "noauth", "udp": false }
+            "settings": { "auth": "noauth", "udp": false },
+            "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
         }],
         "outbounds": [{
             "tag": "proxy",
@@ -2169,4 +2170,222 @@ fn test_ffi_round2_uppercase_nested_filter_safesearch_dialer_proxy_and_catchall_
         pb["data"]["results"][0]["success"], true,
         "pingBatch item must succeed via uppercase StreamSettings.Sockopt.DialerProxy + StringList Selector: {pb}"
     );
+}
+
+#[test]
+fn test_ffi_android_v3_methods_protector_dns_traffic_reset_and_balancer() {
+    let _serial = FFI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = invoke("stopXray", None);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let method_seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let method_seen_srv = method_seen.clone();
+    let (origin_addr, _srv_guard) = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let m_ref = method_seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let first_line = String::from_utf8_lossy(&buf[..n])
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(verb) = first_line.split_whitespace().next() {
+                            *m_ref.lock().unwrap() = verb.to_string();
+                        }
+                    }
+                    let body = b"android-v3-payload-body";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        (addr, handle)
+    });
+
+    // 1. Test C ABI `sc_engine_register_protector`, `sc_engine_set_dns`, `sc_engine_reset_dns`
+    static PROTECT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn test_c_protector(fd: libc::c_int, ctx: *mut libc::c_void) -> bool {
+        assert!(fd >= 0);
+        assert_eq!(ctx as usize, 0xCAFE);
+        PROTECT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    PROTECT_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        sharcore::sc_engine_register_protector(Some(test_c_protector), 0xCAFE as *mut libc::c_void);
+        let c_dns = CString::new("1.1.1.1:53,8.8.8.8:53").unwrap();
+        sharcore::sc_engine_set_dns(c_dns.as_ptr());
+    }
+    assert_eq!(sc_types::bootstrap_dns_servers().len(), 2);
+    sc_types::protect_socket_fd(7).unwrap();
+    assert_eq!(PROTECT_COUNT.load(std::sync::atomic::Ordering::Relaxed), 1);
+    sharcore::sc_engine_reset_dns();
+    assert!(sc_types::bootstrap_dns_servers().is_empty());
+    unsafe {
+        sharcore::sc_engine_register_protector(None, std::ptr::null_mut());
+    }
+
+    // 2. Test `trafficStats(reset=false / true)` & `balancerStatus` on a running instance
+    let socks_port = invoke("getFreePorts", Some(json!({"count": 1})))["data"]["ports"][0]
+        .as_u64()
+        .unwrap() as u16;
+    let cfg = json!({
+        "inbounds": [{
+            "tag": "socks-in",
+            "protocol": "socks",
+            "listen": "127.0.0.1",
+            "port": socks_port,
+            "settings": { "auth": "noauth", "udp": false },
+            "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
+        }],
+        "outbounds": [
+            { "tag": "edge-1", "protocol": "freedom", "settings": {} },
+            { "tag": "direct", "protocol": "freedom", "settings": {} }
+        ],
+        "observatory": {
+            "subjectSelector": ["edge-"],
+            "probeUrl": format!("http://127.0.0.1:{}/obs", origin_addr.port()),
+            "probeInterval": "10s"
+        },
+        "routing": {
+            "balancers": [{
+                "tag": "auto-bal",
+                "selector": ["edge-"],
+                "fallbackTag": "edge-1",
+                "strategy": { "type": "leastPing" }
+            }],
+            "rules": [{
+                "type": "field",
+                "inboundTag": ["socks-in"],
+                "balancerTag": "auto-bal"
+            }]
+        }
+    });
+    assert_eq!(
+        invoke("runXray", Some(json!({ "xrayJson": cfg.to_string() })))["success"],
+        true
+    );
+
+    let send_one_http = || {
+        rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+                .await
+                .unwrap();
+            s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut g = [0u8; 2];
+            s.read_exact(&mut g).await.unwrap();
+            let ip = match origin_addr.ip() {
+                std::net::IpAddr::V4(v4) => v4.octets(),
+                _ => unreachable!(),
+            };
+            let p = origin_addr.port().to_be_bytes();
+            s.write_all(&[0x05, 0x01, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], p[0], p[1]])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            s.read_exact(&mut rep).await.unwrap();
+            s.write_all(b"GET /stats HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            assert!(String::from_utf8_lossy(&out).contains("android-v3-payload-body"));
+        });
+    };
+
+    send_one_http();
+
+    // `trafficStats(reset=true)` returns positive delta, then immediate `trafficStats(reset=false)` is 0!
+    let ts1 = invoke("trafficStats", Some(json!({ "reset": true })));
+    assert_eq!(ts1["success"], true);
+    assert_eq!(ts1["data"]["running"], true);
+    let edge_ts1 = &ts1["data"]["outbounds"]["edge-1"];
+    let up1 = edge_ts1["up"].as_u64().unwrap();
+    let down1 = edge_ts1["down"].as_u64().unwrap();
+    assert!(up1 > 0 && down1 > 0, "expected positive traffic delta: {edge_ts1}");
+
+    let ts2 = invoke("trafficStats", Some(json!({ "reset": false })));
+    let edge_ts2 = &ts2["data"]["outbounds"]["edge-1"];
+    assert_eq!(edge_ts2["up"], 0);
+    assert_eq!(edge_ts2["down"], 0);
+
+    // Cumulative `queryStats` remains unaffected by `trafficStats(reset=true)`!
+    let qs = invoke("queryStats", None);
+    let edge_qs = qs["data"]["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["tag"] == "edge-1")
+        .unwrap();
+    assert_eq!(edge_qs["uplink"], up1);
+    assert_eq!(edge_qs["downlink"], down1);
+
+    // `balancerStatus` returns `auto-bal` with `targets: ["edge-1"]`!
+    let bs = invoke("balancerStatus", Some(json!({ "tags": ["auto-bal"] })));
+    assert_eq!(bs["success"], true, "balancerStatus failed: {bs}");
+    let bals = bs["data"]["balancers"].as_array().unwrap();
+    assert_eq!(bals.len(), 1);
+    assert_eq!(bals[0]["tag"], "auto-bal");
+    assert_eq!(bals[0]["targets"][0], "edge-1");
+
+    let _ = invoke("stopXray", None);
+
+    // 3. Test `pingBatch` with `method: "GET"` and `pingBatchStart` / `pingBatchPoll`
+    let probe_item = json!({
+        "outbounds": [{ "tag": "proxy", "protocol": "freedom", "settings": {} }]
+    });
+    let pb_get = invoke(
+        "pingBatch",
+        Some(json!({
+            "configs": [{ "xrayJson": probe_item.to_string(), "outboundTag": "proxy" }],
+            "timeout": 3,
+            "method": "GET",
+            "url": format!("http://127.0.0.1:{}/probe", origin_addr.port())
+        })),
+    );
+    assert_eq!(pb_get["success"], true, "pingBatch GET failed: {pb_get}");
+    assert_eq!(pb_get["data"]["results"][0]["success"], true);
+    assert_eq!(*method_seen.lock().unwrap(), "GET");
+
+    let job_id = "android-batch-test-01";
+    let start_res = invoke(
+        "pingBatchStart",
+        Some(json!({
+            "id": job_id,
+            "configs": [{ "xrayJson": probe_item.to_string(), "outboundTag": "proxy" }],
+            "timeout": 3,
+            "method": "GET",
+            "url": format!("http://127.0.0.1:{}/stream", origin_addr.port())
+        })),
+    );
+    assert_eq!(start_res["success"], true, "pingBatchStart failed: {start_res}");
+    let mut finished = false;
+    for _ in 0..40 {
+        let poll = invoke("pingBatchPoll", Some(json!({ "id": job_id })));
+        assert_eq!(poll["success"], true);
+        if poll["data"]["finished"] == true {
+            assert_eq!(poll["data"]["results"][0]["done"], true);
+            assert_eq!(poll["data"]["results"][0]["success"], true);
+            finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(finished, "pingBatchPoll did not finish in time");
 }

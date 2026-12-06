@@ -175,6 +175,16 @@ impl ObservatoryTable {
             .get(tag)
             .and_then(|h| h.snapshot.clone())
     }
+
+    pub fn all_snapshots(&self) -> Vec<(String, NodeObservation)> {
+        let guard = self.entries.read();
+        let mut out: Vec<(String, NodeObservation)> = guard
+            .iter()
+            .filter_map(|(k, h)| h.snapshot.as_ref().map(|s| (k.clone(), s.clone())))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1048,16 +1058,15 @@ async fn direct_connectivity_ok(url_str: &str, timeout: Duration) -> Result<()> 
     let port = parsed
         .port()
         .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+    let resolver: Arc<dyn sc_types::DnsResolver> = Arc::new(sc_types::SystemDnsResolver);
+    let target = if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>()
+    {
+        TargetAddr::Ip(SocketAddr::new(ip, port))
+    } else {
+        TargetAddr::Domain(host.to_string(), port)
+    };
     tokio::time::timeout(timeout, async {
-        let mut addrs = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(ScError::Io)?;
-        let sa = addrs
-            .next()
-            .ok_or_else(|| ScError::Dns("connectivity lookup empty".into()))?;
-        let _tcp = tokio::net::TcpStream::connect(sa)
-            .await
-            .map_err(ScError::Io)?;
+        let _tcp = sc_transport::tcp::connect_tcp(&target, None, &resolver).await?;
         Ok(())
     })
     .await
