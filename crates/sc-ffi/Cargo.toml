@@ -1,0 +1,37 @@
+[package]
+name = "sc-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "sharcore"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dev-dependencies]
+prost.workspace = true
+
+[dependencies]
+sc-types.workspace = true
+sc-transport.workspace = true
+sc-proto.workspace = true
+sc-router.workspace = true
+sc-tun.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+boring.workspace = true
+tokio-boring.workspace = true
+rand.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+uuid.workspace = true
+url.workspace = true
+libc.workspace = true
+http.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true

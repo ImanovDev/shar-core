@@ -1,0 +1,147 @@
+# SharCore
+
+Modular, ultra-low-memory Rust proxy & `utun` network engine for VPN clients, implementing an Xray-compatible JSON configuration pipeline (`v26.11.9` wire baseline) and a panic-safe `Invoke` (`apiVersion = 3`) C ABI.
+
+Designed from the ground up for constrained mobile sandboxes such as Apple's `NEPacketTunnelProvider` (~4–7 MB physical memory footprint under heavy multi-stream traffic, well inside iOS's 49 MB Jetsam ceiling) without Go runtime overhead or `tun2socks` bridges.
+
+---
+
+## Highlights
+
+- **Protocols (`sc-proto`)**:
+  - `VLESS` (`xtls-rprx-vision` asymmetric raw splice with outer TLS 1.3 verification, `UUIDv5`, `XUDP` `0x03`)
+  - `Hysteria2` (`quinn` QUIC with `BBR` & `Hysteria Brutal`, `finalmask.quicParams`, `salamander` MTU accounting)
+  - `Trojan`
+  - `Shadowsocks` (AEAD & 2022 BLAKE3 in-place without per-packet heap allocations)
+  - `Freedom`, `Blackhole` (HTTP `403` + per-tag dispatch counters), `Loopback` (fail-closed), `DNS` (`nonIPQuery`, `dialerProxy`)
+- **Transports & Anti-DPI (`sc-transport`)**:
+  - BoringSSL (`mlkem` post-quantum `X25519MLKEM768`) with accurate browser fingerprints (`Chrome 155` with `trust_anchors`, `Firefox 148`, `Safari/iOS`, `Edge`, `random`), cached `SSL_CTX`, and `verifyPeerCertByName`
+  - `REALITY` TLS 1.3 (`X25519MLKEM768` + `X25519` + `Ed25519`/`HMAC-SHA512`, active `spiderX` web crawler fallback over H2/H1.1)
+  - `XHTTP` / `SplitHTTP` (`stream-one`, `stream-up`, `packet-up`, `downloadSettings`, H2/H3 `XmuxPool`, RFC 7541 Huffman `tokenish` padding)
+  - `gRPC` (`gun` & `multi` with H2 flow-control backpressure), `WebSocket` (`?ed=` early data), `TCP` (RFC 8305 Happy Eyeballs, `IP_BOUND_IF`, `sockopt.dialerProxy` proxy chains)
+  - `finalmask` pipeline: `fragment` (`TCP_NODELAY`), `header-custom`, `salamander`, `udphop` (`intervalLocal` socket rotation)
+- **Routing, Sniffing & DNS (`sc-router`)**:
+  - Streaming `.dat` loader (`geoip.dat`, `geosite.dat`, and custom `ext:<file>.dat:<tag>` lists) backed by ASCII `RegexSet` + `Aho-Corasick`
+  - Multi-packet post-quantum `QUIC Initial` (`v1`/`v2`), multi-record `TLS ClientHello`, and `HTTP` domain sniffer
+  - Parallel HTTP/2 RFC 8484 DoH + `singleflight` deduplication, `dns.hosts` static & CNAME overrides (including SafeSearch VIP synthesis and `TYPE 65` HTTPS/SVCB suppression), zero-leak tunnel routing
+  - Load balancers (`random`, `roundRobin`, `leastPing`, `leastLoad`) with `observatory` and `burstObservatory` background probes
+- **Direct Userspace Tunnel (`sc-tun`)**:
+  - `smoltcp` IPv4/IPv6 TCP/IP stack directly over Darwin `utun` (`env.xray.tun.fd`) with two-tier socket buffers, `4 MiB` global queue budget, and 64-flow Full-Cone UDP NAT
+  - Local `SOCKS5` (RFC 1928/1929 + `UDP ASSOCIATE`), `HTTP CONNECT`, and `mixed` inbound servers
+- **Neutral C ABI (`sc-ffi`)**:
+  - Two exported C functions: `sc_engine_invoke` and `sc_engine_free_str`, protected by `catch_unwind`
+  - Full `Invoke` `apiVersion = 3` JSON contract (`runXray`, `stopXray`, `getXrayState`, `xrayVersion`, `testXray`, `getFreePorts`, `queryStats`, `queryBlocked`, `pingBatch`, `pingStreamStart`/`Poll`/`Cancel`, `healthSnapshot`/`Wait`, `runtimeStats`, `shedConns` with `malloc_zone_pressure_relief`)
+
+---
+
+## Crate Layout
+
+| Crate | Responsibility |
+| --- | --- |
+| `crates/sc-types` | Traits (`AsyncStream`, `OutboundHandler`, `DnsResolver`, `TrafficDispatcher`), case-insensitive Xray JSON config parser, stream telemetry & `AtomicWaker` flow shedding |
+| `crates/sc-transport` | TCP Happy Eyeballs, BoringSSL uTLS fingerprints, `REALITY`, Vision splice, `XHTTP`, `gRPC`, `WebSocket`, `finalmask` |
+| `crates/sc-proto` | `VLESS`, `Hysteria2`, `Trojan`, `Shadowsocks`, `Freedom`, `Blackhole`, `Loopback`, `DNS` outbounds |
+| `crates/sc-router` | Streaming `.dat` geodata/filter matchers, `HTTP`/`TLS`/PQ-`QUIC` sniffer, DoH/DNS engine, balancers & observatories |
+| `crates/sc-tun` | `smoltcp` Darwin `utun` packet engine + `SOCKS5`/`HTTP`/`mixed` local inbounds |
+| `crates/sc-ffi` | `libsharcore` static/shared library implementing `sc_engine_invoke` / `sc_engine_free_str` |
+
+Detailed wire and protocol specifications live in [`specs/`](specs/).
+
+---
+
+## Quick Start (Apple / Swift)
+
+### Option 1: Swift Package Manager
+
+Add `https://github.com/ImanovDev/shar-core` in Xcode (**File → Add Package Dependencies…**) or in `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/ImanovDev/shar-core.git", from: "0.1.0")
+]
+```
+
+Link the `SharCore` product (`libc++` and `libresolv` are linked automatically by the SwiftPM wrapper target).
+
+### Option 2: Build `SharCore.xcframework` from Source
+
+Prerequisites: `rustup` (with `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-apple-darwin`, `x86_64-apple-darwin`), Xcode Command Line Tools, and `cmake` (for BoringSSL).
+
+```bash
+# Universal release build (iOS + iOS Simulator + universal macOS) -> dist/SharCore.xcframework
+./scripts/build-apple.sh
+
+# Fast development build (iOS + iOS Simulator + Apple Silicon macOS)
+SHAR_CORE_TARGETS=ios ./scripts/build-apple.sh
+
+# Custom framework bundle identifier & output directory
+SHAR_CORE_BUNDLE_ID=com.example.vpn.SharCore \
+SHAR_CORE_OUTPUT=/path/to/Frameworks/SharCore.xcframework \
+./scripts/build-apple.sh
+```
+
+When linking `SharCore.xcframework` manually without SwiftPM, add `libc++.tbd` and `libresolv.tbd` to **Frameworks and Libraries**.
+
+### Calling from Swift
+
+```swift
+import Foundation
+import SharCore
+
+enum CoreEngine {
+    static func invoke(_ requestJSON: String) -> String {
+        requestJSON.withCString { cReq in
+            guard let rawReply = sc_engine_invoke(cReq) else {
+                return #"{"success":false,"data":null,"error":"null core response"}"#
+            }
+            defer { sc_engine_free_str(rawReply) }
+            return String(cString: rawReply)
+        }
+    }
+}
+```
+
+Example request (`apiVersion = 3`):
+
+```json
+{
+  "apiVersion": 3,
+  "method": "runXray",
+  "payload": {
+    "xrayJson": "{ ... }"
+  }
+}
+```
+
+See [`specs/01-ffi-invoke.md`](specs/01-ffi-invoke.md) for the complete method and payload reference.
+
+---
+
+## Testing & Upstream Diffing
+
+```bash
+# Run unit & end-to-end integration suites across all workspace crates
+cargo test --workspace
+
+# Strict lint check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Track client-relevant changes between upstream XTLS/libXray & Xray-core tags
+python3 scripts/libxray-diff.py --from v26.11.9 --to latest
+```
+
+---
+
+## На русском
+
+**SharCore** — универсальное модульное сетевое ядро для VPN-клиентов на Rust, совместимое по JSON-конфигурации и контракту вызовов `Invoke` (`apiVersion = 3`) с экосистемой `Xray-core` / `libXray` (база протоколов — `v26.11.9`).
+
+- **Никаких зашитых клиентских списков**: ядро не содержит встроенных доменных баз или продуктовой логики конкретного приложения; стандартные `geoip.dat`, `geosite.dat` и любые внешние базы (`ext:<файл>.dat:<тег>`) подключаются динамически через `env.xray.location.asset`.
+- **Память под лимит Network Extension на iOS (49 МБ)**: встроенный стек `smoltcp` читает `utun` напрямую по файловому дескриптору `env.xray.tun.fd` без `tun2socks` и Go-рантайма (рабочий расход — ~4–7 МБ, размер Mach-O расширения — ~13 МБ).
+- **Сборка и подключение**: готовый `SharCore.xcframework.zip` публикуется в GitHub Releases при выпуске тега `v*` (подключается через Swift Package Manager), либо собирается локально из исходников скриптом `./scripts/build-apple.sh` с возможностью задать собственный `SHAR_CORE_BUNDLE_ID`.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

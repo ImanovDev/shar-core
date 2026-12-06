@@ -1,0 +1,36 @@
+[package]
+name = "sc-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sc-types.workspace = true
+sc-transport.workspace = true
+tokio.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+prost.workspace = true
+ipnet.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+aes.workspace = true
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+boring.workspace = true
+tokio-boring.workspace = true
+rand.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+h2.workspace = true

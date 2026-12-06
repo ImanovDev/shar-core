@@ -1,0 +1,11 @@
+/target
+/dist
+/build
+/.build
+/.swiftpm
+*.xcframework
+*.xcframework/
+*.xcframework.zip
+*.sha256
+.DS_Store
+*.swp
