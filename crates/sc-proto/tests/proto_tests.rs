@@ -1198,6 +1198,13 @@ fn generate_self_signed_cert(dir: &Path) -> (PathBuf, PathBuf, String) {
 
 #[tokio::test]
 async fn test_live_xray_udp_sockets_and_hysteria2_if_permitted() {
+    if !xray_oracle_bin().exists() {
+        eprintln!(
+            "skipping live xray UDP oracle test: {} not present",
+            xray_oracle_bin().display()
+        );
+        return;
+    }
     let Some(hy2_port) = try_reserve_free_udp_port() else {
         // Current Seatbelt sandbox blocks `AF_INET SOCK_DGRAM` (`Operation not permitted`);
         // UDP wire encryption/framing is covered by unit tests + XUDP/Trojan stream-UDP tests above.
