@@ -3,9 +3,13 @@
 
 pub mod health;
 pub mod instance;
+pub mod packets_ffi;
+pub mod physical_dns;
 pub mod probes;
 #[cfg(target_os = "android")]
 pub mod android_jni;
+
+pub use packets_ffi::*;
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};

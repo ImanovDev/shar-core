@@ -9,8 +9,7 @@ use async_trait::async_trait;
 use sc_proto::build_outbound;
 use sc_types::config::{BalancerConfig, EngineConfig, OutboundConfig};
 use sc_types::{
-    BoxStream, DnsResolver, ScError, OutboundHandler, ProxyDialer, Result, SystemDnsResolver,
-    TargetAddr,
+    BoxStream, DnsResolver, ScError, OutboundHandler, ProxyDialer, Result, TargetAddr,
 };
 use parking_lot::Mutex;
 use rand::RngCore;
@@ -20,6 +19,7 @@ use tokio::sync::{Semaphore, watch};
 use url::Url;
 
 use crate::instance::parse_engine_config;
+use crate::physical_dns::{build_probe_dns_resolver, validate_non_tunnel_interface};
 
 pub const PING_DELAY_ERROR: i64 = 10_000;
 pub const PING_DELAY_TIMEOUT: i64 = 11_000;
@@ -60,6 +60,8 @@ pub struct PingBatchRequest {
     pub url: String,
     #[serde(default)]
     pub method: String,
+    #[serde(default)]
+    pub interface: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -114,6 +116,8 @@ pub struct PingStreamStartRequest {
     pub method: String,
     #[serde(default)]
     pub concurrency: usize,
+    #[serde(default)]
+    pub interface: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -418,6 +422,62 @@ fn select_primary_outbound<'a>(
     Ok(&cfg.outbounds[0])
 }
 
+fn inspect_and_apply_probe_interface(
+    ob_cfg: &OutboundConfig,
+    req_interface: Option<&str>,
+) -> std::result::Result<(OutboundConfig, Option<String>), String> {
+    let mut existing_iface: Option<String> = None;
+
+    if let Some(raw_if) = ob_cfg
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.sockopt.as_ref())
+        .and_then(|so| so.interface.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing_iface = Some(validate_non_tunnel_interface(raw_if)?);
+    }
+
+    if let Some(dl_if) = ob_cfg
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.xhttp_settings.as_ref())
+        .and_then(|xh| xh.download_settings.as_ref())
+        .and_then(|ds| ds.sockopt.as_ref())
+        .and_then(|so| so.interface.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let valid_dl = validate_non_tunnel_interface(dl_if)?;
+        if existing_iface.is_none() {
+            existing_iface = Some(valid_dl);
+        }
+    }
+
+    let effective_iface = match req_interface.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(req_if) => Some(validate_non_tunnel_interface(req_if)?),
+        None => existing_iface,
+    };
+
+    let mut patched = ob_cfg.clone();
+    if let Some(ref iface) = effective_iface {
+        let ss = patched.stream_settings.get_or_insert_with(Default::default);
+        ss.sockopt
+            .get_or_insert_with(Default::default)
+            .interface = Some(iface.clone());
+        if let Some(ref mut xh) = ss.xhttp_settings
+            && let Some(ref mut ds) = xh.download_settings
+        {
+            ds.sockopt
+                .get_or_insert_with(Default::default)
+                .interface = Some(iface.clone());
+        }
+    }
+
+    Ok((patched, effective_iface))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_dialer_proxy_chain(
     cfg: &EngineConfig,
@@ -427,6 +487,7 @@ fn resolve_dialer_proxy_chain(
     visiting: &mut HashSet<String>,
     built_map: &mut HashMap<String, Arc<dyn OutboundHandler>>,
     aux_list: &mut Vec<Arc<dyn OutboundHandler>>,
+    inherited_interface: Option<&str>,
     resolver: &Arc<dyn DnsResolver>,
 ) -> std::result::Result<(), String> {
     if depth > MAX_PROBE_DIAL_DEPTH {
@@ -469,8 +530,16 @@ fn resolve_dialer_proxy_chain(
         ));
     };
 
+    let (patched_target_cfg, hop_iface) =
+        inspect_and_apply_probe_interface(target_cfg, inherited_interface)?;
+    let hop_resolver = if hop_iface.as_deref() == inherited_interface {
+        Arc::clone(resolver)
+    } else {
+        build_probe_dns_resolver(hop_iface.as_deref())?
+    };
+
     visiting.insert(dep_tag.to_string());
-    for nested_dep in collect_dialer_proxy_tags(target_cfg) {
+    for nested_dep in collect_dialer_proxy_tags(&patched_target_cfg) {
         resolve_dialer_proxy_chain(
             cfg,
             dep_tag,
@@ -479,21 +548,23 @@ fn resolve_dialer_proxy_chain(
             visiting,
             built_map,
             aux_list,
-            resolver,
+            hop_iface.as_deref(),
+            &hop_resolver,
         )?;
     }
     visiting.remove(dep_tag);
 
     // If `dep_tag` was a balancer whose picked member was already built under its own tag, reuse it.
-    if let Some(member_tag) = target_cfg.tag.as_deref().filter(|t| !t.is_empty())
+    if let Some(member_tag) = patched_target_cfg.tag.as_deref().filter(|t| !t.is_empty())
         && let Some(existing) = built_map.get(member_tag).cloned()
     {
         built_map.insert(dep_tag.to_string(), existing);
         return Ok(());
     }
 
-    let handler = build_outbound(target_cfg, Arc::clone(resolver)).map_err(|e| e.to_string())?;
-    if let Some(member_tag) = target_cfg.tag.as_deref().filter(|t| !t.is_empty())
+    let handler =
+        build_outbound(&patched_target_cfg, Arc::clone(&hop_resolver)).map_err(|e| e.to_string())?;
+    if let Some(member_tag) = patched_target_cfg.tag.as_deref().filter(|t| !t.is_empty())
         && member_tag != dep_tag
     {
         built_map.insert(member_tag.to_string(), Arc::clone(&handler));
@@ -506,17 +577,33 @@ fn resolve_dialer_proxy_chain(
 fn prepare_probe_outbound(
     xray_json: &str,
     wanted_tag: &str,
-    resolver: &Arc<dyn DnsResolver>,
+    req_interface: Option<&str>,
+    default_resolver: &Arc<dyn DnsResolver>,
 ) -> std::result::Result<ProbeOutboundBundle, String> {
     let trimmed = xray_json.trim();
     if trimmed.is_empty() {
         return Err("ping Xray JSON is empty".to_string());
     }
     let cfg = parse_engine_config(trimmed).map_err(|e| format!("invalid ping config: {e}"))?;
-    let primary_cfg = select_primary_outbound(&cfg, wanted_tag)?;
-    let primary = build_outbound(primary_cfg, Arc::clone(resolver)).map_err(|e| e.to_string())?;
+    let raw_primary_cfg = select_primary_outbound(&cfg, wanted_tag)?;
+    let (primary_cfg, eff_iface) =
+        inspect_and_apply_probe_interface(raw_primary_cfg, req_interface)?;
 
-    let direct_deps = collect_dialer_proxy_tags(primary_cfg);
+    let req_clean = req_interface.map(str::trim).filter(|s| !s.is_empty());
+    let item_resolver = if eff_iface.is_some() && eff_iface.as_deref() != req_clean {
+        build_probe_dns_resolver(eff_iface.as_deref())?
+    } else if let Some(ref iface) = eff_iface {
+        // When `req_interface` was provided, build (or validate) the physical interface resolver.
+        let _ = iface;
+        Arc::clone(default_resolver)
+    } else {
+        Arc::clone(default_resolver)
+    };
+
+    let primary =
+        build_outbound(&primary_cfg, Arc::clone(&item_resolver)).map_err(|e| e.to_string())?;
+
+    let direct_deps = collect_dialer_proxy_tags(&primary_cfg);
     if direct_deps.is_empty() {
         return Ok(ProbeOutboundBundle::new(primary, Vec::new()));
     }
@@ -544,7 +631,8 @@ fn prepare_probe_outbound(
             &mut visiting,
             &mut built_map,
             &mut aux_list,
-            resolver,
+            eff_iface.as_deref(),
+            &item_resolver,
         ) {
             primary.shutdown();
             for aux in aux_list {
@@ -573,9 +661,10 @@ fn prepare_probe_outbound(
 fn validate_probe_outbound_spec(
     xray_json: &str,
     wanted_tag: &str,
-    resolver: &Arc<dyn DnsResolver>,
+    req_interface: Option<&str>,
+    default_resolver: &Arc<dyn DnsResolver>,
 ) -> std::result::Result<(), String> {
-    let bundle = prepare_probe_outbound(xray_json, wanted_tag, resolver)?;
+    let bundle = prepare_probe_outbound(xray_json, wanted_tag, req_interface, default_resolver)?;
     bundle.shutdown();
     Ok(())
 }
@@ -785,6 +874,9 @@ pub fn validate_ping_batch(req: &PingBatchRequest) -> std::result::Result<Url, S
     {
         return Err("ping batch method must be HEAD or GET".to_string());
     }
+    if let Some(raw_if) = req.interface.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_non_tunnel_interface(raw_if)?;
+    }
     validate_probe_url(
         &req.url,
         "ping batch URL must be an absolute HTTP or HTTPS URL",
@@ -792,7 +884,23 @@ pub fn validate_ping_batch(req: &PingBatchRequest) -> std::result::Result<Url, S
 }
 
 pub async fn run_ping_batch(req: PingBatchRequest, url: Url) -> Vec<PingBatchItemResponse> {
-    let resolver: Arc<dyn DnsResolver> = Arc::new(SystemDnsResolver);
+    let req_iface = req
+        .interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolver: Arc<dyn DnsResolver> = match build_probe_dns_resolver(req_iface) {
+        Ok(r) => r,
+        Err(err) => {
+            return (0..req.configs.len())
+                .map(|_| PingBatchItemResponse {
+                    success: false,
+                    delay: PING_DELAY_ERROR,
+                    error: Some(err.clone()),
+                })
+                .collect();
+        }
+    };
     let timeout = Duration::from_secs(req.timeout as u64);
     let http_method: &'static str = if req.method.eq_ignore_ascii_case("GET") {
         "GET"
@@ -804,7 +912,7 @@ pub async fn run_ping_batch(req: PingBatchRequest, url: Url) -> Vec<PingBatchIte
     let mut results: Vec<PingBatchItemResponse> = Vec::with_capacity(req.configs.len());
 
     for item in &req.configs {
-        match prepare_probe_outbound(&item.xray_json, &item.outbound_tag, &resolver) {
+        match prepare_probe_outbound(&item.xray_json, &item.outbound_tag, req_iface, &resolver) {
             Ok(bundle) => {
                 prepared.push(Some(bundle));
                 results.push(PingBatchItemResponse {
@@ -908,13 +1016,18 @@ impl PingStreamRegistry {
             return Err("ping stream configs are empty".into());
         }
         if req.configs.len() > MAX_PING_STREAM_ITEMS {
-            return Err("ping stream contains more than 64 configs".into());
+            return Err(format!(
+                "ping stream contains more than {MAX_PING_STREAM_ITEMS} configs"
+            ));
         }
         if req.timeout <= 0 || req.timeout > 30 {
             return Err("ping stream timeout must be within 1...30".into());
         }
         if req.concurrency == 0 || req.concurrency > 16 {
             return Err("ping stream concurrency must be within 1...16".into());
+        }
+        if let Some(raw_if) = req.interface.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_non_tunnel_interface(raw_if)?;
         }
         let method = if req.method.is_empty() {
             "HEAD".to_string()
@@ -991,6 +1104,9 @@ impl PingStreamRegistry {
         if req.timeout <= 0 || req.timeout > 30 {
             return Err("ping batch timeout must be within 1...30".into());
         }
+        if let Some(raw_if) = req.interface.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_non_tunnel_interface(raw_if)?;
+        }
         let method = if req.method.is_empty() || req.method.eq_ignore_ascii_case("HEAD") {
             "HEAD".to_string()
         } else if req.method.eq_ignore_ascii_case("GET") {
@@ -1018,6 +1134,7 @@ impl PingStreamRegistry {
             url: req.url,
             method: method.clone(),
             concurrency: 6,
+            interface: req.interface,
         };
 
         let mut map = self.jobs.lock();
@@ -1127,14 +1244,41 @@ async fn run_ping_stream_job(
     url: Url,
     method: String,
 ) {
-    let resolver: Arc<dyn DnsResolver> = Arc::new(SystemDnsResolver);
+    let req_iface_owned = req
+        .interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let resolver: Arc<dyn DnsResolver> = match build_probe_dns_resolver(req_iface_owned.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            let mut g = job.state.lock();
+            for item_res in &mut g.results {
+                *item_res = PingStreamItemResult {
+                    state: "invalid".into(),
+                    success: false,
+                    delay: PING_DELAY_ERROR,
+                    error: Some(err.clone()),
+                };
+            }
+            g.finished = true;
+            g.finished_at = Some(Instant::now());
+            return;
+        }
+    };
     let mut valid_items: Vec<(usize, PingStreamItemRequest)> =
         Vec::with_capacity(req.configs.len());
 
     // Validate each config one at a time and immediately release its temporary bundle so
-    // we never hold up to 64 pre-built QUIC/H2/H3 outbound bundles in memory simultaneously.
+    // we never hold up to 128 pre-built QUIC/H2/H3 outbound bundles in memory simultaneously.
     for (idx, item) in req.configs.into_iter().enumerate() {
-        match validate_probe_outbound_spec(&item.xray_json, &item.outbound_tag, &resolver) {
+        match validate_probe_outbound_spec(
+            &item.xray_json,
+            &item.outbound_tag,
+            req_iface_owned.as_deref(),
+            &resolver,
+        ) {
             Ok(()) => valid_items.push((idx, item)),
             Err(err) => {
                 let mut g = job.state.lock();
@@ -1199,6 +1343,7 @@ async fn run_ping_stream_job(
         let url_c = url.clone();
         let method_c = method.clone();
         let resolver_c = Arc::clone(&resolver);
+        let req_iface_c = req_iface_owned.clone();
         let mut cancel_c = cancel_rx.clone();
         let group_pair = if item.group > 0 {
             group_cancels
@@ -1234,8 +1379,12 @@ async fn run_ping_stream_job(
                 return;
             }
 
-            let bundle =
-                match prepare_probe_outbound(&item.xray_json, &item.outbound_tag, &resolver_c) {
+            let bundle = match prepare_probe_outbound(
+                &item.xray_json,
+                &item.outbound_tag,
+                req_iface_c.as_deref(),
+                &resolver_c,
+            ) {
                     Ok(b) => b,
                     Err(err) => {
                         let mut g = job_c.state.lock();
