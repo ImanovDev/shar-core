@@ -58,7 +58,7 @@ Add `https://github.com/ImanovDev/shar-core` in Xcode (**File → Add Package De
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/ImanovDev/shar-core.git", from: "0.2.0")
+    .package(url: "https://github.com/ImanovDev/shar-core.git", from: "0.3.0")
 ]
 ```
 
