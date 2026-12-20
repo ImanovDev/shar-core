@@ -17,7 +17,6 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::health::{GlobalHealthHub, HealthRequest};
@@ -33,6 +32,7 @@ use crate::probes::{
 pub const API_VERSION: i64 = 3;
 pub const ENGINE_COMPAT_VERSION: &str = "26.11.9";
 pub const MAX_INVOKE_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DNS_ENDPOINT_BYTES: usize = 4096;
 
 const FALLBACK_ERR_CSTR: &CStr =
     c"{\"success\":false,\"data\":null,\"error\":\"failed to encode response\"}";
@@ -94,21 +94,49 @@ fn relieve_malloc_pressure() {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
+
+    #[cfg(target_os = "android")]
+    {
+        const M_PURGE: libc::c_int = -101;
+        const M_PURGE_ALL: libc::c_int = -102;
+        type MalloptFn = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
+        unsafe {
+            let sym = libc::dlsym(libc::RTLD_DEFAULT, c"mallopt".as_ptr());
+            if !sym.is_null() {
+                let mallopt: MalloptFn = std::mem::transmute(sym);
+                if mallopt(M_PURGE_ALL, 0) == 0 {
+                    let _ = mallopt(M_PURGE, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
-fn default_raw_null() -> Box<RawValue> {
-    RawValue::NULL.to_owned()
+/// Wrapper around `serde_json::Value` whose `Drop` drains nested arrays/objects iteratively
+/// so arbitrarily deep parsed JSON trees never overflow small mobile thread stacks.
+struct IterativeValue(Value);
+
+impl Drop for IterativeValue {
+    fn drop(&mut self) {
+        let val = std::mem::replace(&mut self.0, Value::Null);
+        sc_types::drop_value_iterative(val);
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct InvokeEnvelope {
-    #[serde(default)]
     api_version: i64,
-    #[serde(default)]
     method: String,
-    #[serde(default = "default_raw_null")]
-    payload: Box<RawValue>,
+    payload: IterativeValue,
 }
 
 #[derive(Serialize)]
@@ -116,6 +144,61 @@ struct ResponseEnvelope {
     success: bool,
     data: Value,
     error: String,
+}
+
+/// Streaming `std::io::Write` sink capped at `limit` bytes so oversized JSON responses abort
+/// immediately at `limit + 1` bytes instead of allocating the full string first.
+pub struct LimitedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl LimitedWriter {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(256.min(limit)),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    pub fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "invoke response exceeds size limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CountGeoDataPayload {
+    #[serde(default)]
+    dat_dir: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    geo_type: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -180,14 +263,18 @@ fn err_response(msg: impl Into<String>) -> String {
     })
 }
 
-fn encode_envelope(env: ResponseEnvelope) -> String {
-    match serde_json::to_string(&env) {
-        Ok(raw) => {
-            if raw.len() > MAX_INVOKE_JSON_BYTES {
-                r#"{"success":false,"data":null,"error":"invoke response exceeds the 16 MiB size limit"}"#.to_string()
-            } else {
-                raw
-            }
+fn encode_envelope(mut env: ResponseEnvelope) -> String {
+    let mut writer = LimitedWriter::new(MAX_INVOKE_JSON_BYTES);
+    let write_res = serde_json::to_writer(&mut writer, &env);
+    let data = std::mem::replace(&mut env.data, Value::Null);
+    sc_types::drop_value_iterative(data);
+    match write_res {
+        Ok(()) => String::from_utf8(writer.into_bytes()).unwrap_or_else(|_| {
+            r#"{"success":false,"data":null,"error":"failed to encode response"}"#.to_string()
+        }),
+        Err(_) if writer.exceeded() => {
+            r#"{"success":false,"data":null,"error":"invoke response exceeds the 16 MiB size limit"}"#
+                .to_string()
         }
         Err(_) => {
             r#"{"success":false,"data":null,"error":"failed to encode response"}"#.to_string()
@@ -195,14 +282,64 @@ fn encode_envelope(env: ResponseEnvelope) -> String {
     }
 }
 
+fn parse_invoke_envelope(req_str: &str) -> std::result::Result<InvokeEnvelope, String> {
+    let mut de = serde_json::Deserializer::from_str(req_str);
+    let mut root = IterativeValue(
+        Value::deserialize(serde_stacker::Deserializer::new(&mut de))
+            .map_err(|e| format!("invalid invoke json: {e}"))?,
+    );
+    de.end()
+        .map_err(|e| format!("invalid invoke json: {e}"))?;
+
+    let Value::Object(ref mut map) = root.0 else {
+        return Err("invalid invoke json: expected JSON object".into());
+    };
+
+    let api_version = match map.remove("apiVersion") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .ok_or_else(|| "invalid invoke json: invalid apiVersion".to_string())?,
+        Some(other) => {
+            sc_types::drop_value_iterative(other);
+            return Err("invalid invoke json: invalid apiVersion".into());
+        }
+    };
+
+    let method = match map.remove("method") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s,
+        Some(other) => {
+            sc_types::drop_value_iterative(other);
+            return Err("invalid invoke json: invalid method".into());
+        }
+    };
+
+    let payload = IterativeValue(map.remove("payload").unwrap_or(Value::Null));
+
+    Ok(InvokeEnvelope {
+        api_version,
+        method,
+        payload,
+    })
+}
+
 fn decode_payload<T: for<'de> Deserialize<'de> + Default>(
-    raw: &RawValue,
+    raw: &IterativeValue,
 ) -> std::result::Result<T, String> {
-    let s = raw.get().trim();
-    if s.is_empty() || s == "null" {
+    if raw.0.is_null() {
         return Ok(T::default());
     }
-    serde_json::from_str(s).map_err(|e| format!("invalid payload: {e}"))
+    T::deserialize(serde_stacker::Deserializer::new(&raw.0))
+        .map_err(|e| format!("invalid payload: {e}"))
+}
+
+fn decode_required_payload<T: for<'de> Deserialize<'de>>(
+    raw: &IterativeValue,
+    label: &str,
+) -> std::result::Result<T, String> {
+    T::deserialize(serde_stacker::Deserializer::new(&raw.0))
+        .map_err(|e| format!("invalid {label} payload: {e}"))
 }
 
 fn into_raw_cstring(resp: String) -> *mut c_char {
@@ -217,18 +354,24 @@ fn into_raw_cstring(resp: String) -> *mut c_char {
 ///
 /// # Safety
 /// `request_json` must be either null or a valid pointer to a NUL-terminated C string that
-/// remains valid for reads for the duration of this call.
+/// remains valid for reads for at least `min(strlen(request_json) + 1, MAX_INVOKE_JSON_BYTES + 1)`
+/// bytes for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sc_engine_invoke(request_json: *const c_char) -> *mut c_char {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let resp = if request_json.is_null() {
             err_response("request is null")
         } else {
-            let c_str = unsafe { CStr::from_ptr(request_json) };
-            let bytes = c_str.to_bytes();
-            if bytes.len() > MAX_INVOKE_JSON_BYTES {
+            let len = unsafe {
+                libc::strnlen(
+                    request_json as *const libc::c_char,
+                    MAX_INVOKE_JSON_BYTES + 1,
+                )
+            };
+            if len > MAX_INVOKE_JSON_BYTES {
                 err_response("invoke request exceeds the 16 MiB size limit")
             } else {
+                let bytes = unsafe { std::slice::from_raw_parts(request_json as *const u8, len) };
                 match std::str::from_utf8(bytes) {
                     Ok(s) => dispatch_json(s),
                     Err(_) => err_response("invalid utf-8 in invoke request"),
@@ -278,29 +421,49 @@ pub unsafe extern "C" fn sc_engine_register_protector(
     cb: Option<CProtectorFn>,
     ctx: *mut libc::c_void,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| match cb {
-        Some(func) => {
-            let wrapped = SendSyncCtx(ctx);
-            sc_types::set_socket_protector(Some(Arc::new(move |fd: i32| {
-                let c = &wrapped;
-                unsafe { func(fd, c.0) }
-            })));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if sc_types::is_in_host_callback() {
+            return;
         }
-        None => sc_types::set_socket_protector(None),
+        match cb {
+            Some(func) => {
+                let wrapped = SendSyncCtx(ctx);
+                sc_types::set_socket_protector(Some(Arc::new(move |fd: i32| {
+                    let c = &wrapped;
+                    unsafe { func(fd, c.0) }
+                })));
+            }
+            None => sc_types::set_socket_protector(None),
+        }
     }));
 }
 
 /// Configure one or more physical bootstrap DNS servers (e.g. `"8.8.8.8:53"`).
 ///
 /// # Safety
-/// `endpoint` must be either null (clears DNS) or a valid NUL-terminated UTF-8 C string.
+/// `endpoint` must be either null (clears DNS) or a valid pointer to a NUL-terminated UTF-8
+/// C string readable up to `MAX_DNS_ENDPOINT_BYTES + 1` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sc_engine_set_dns(endpoint: *const c_char) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        if sc_types::is_in_host_callback() {
+            return;
+        }
         if endpoint.is_null() {
             sc_types::reset_bootstrap_dns();
-        } else if let Ok(s) = unsafe { CStr::from_ptr(endpoint) }.to_str() {
-            sc_types::set_bootstrap_dns(Some(s));
+        } else {
+            let len = unsafe {
+                libc::strnlen(
+                    endpoint as *const libc::c_char,
+                    MAX_DNS_ENDPOINT_BYTES + 1,
+                )
+            };
+            if len <= MAX_DNS_ENDPOINT_BYTES {
+                let bytes = unsafe { std::slice::from_raw_parts(endpoint as *const u8, len) };
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    sc_types::set_bootstrap_dns(Some(s));
+                }
+            }
         }
     }));
 }
@@ -309,6 +472,9 @@ pub unsafe extern "C" fn sc_engine_set_dns(endpoint: *const c_char) {
 #[unsafe(no_mangle)]
 pub extern "C" fn sc_engine_reset_dns() {
     let _ = catch_unwind(|| {
+        if sc_types::is_in_host_callback() {
+            return;
+        }
         sc_types::reset_bootstrap_dns();
     });
 }
@@ -318,13 +484,28 @@ pub fn dispatch_json(req_str: &str) -> String {
         return err_response("invoke request exceeds the 16 MiB size limit");
     }
 
-    let env: InvokeEnvelope = match serde_json::from_str(req_str) {
+    let env = match parse_invoke_envelope(req_str) {
         Ok(v) => v,
-        Err(e) => return err_response(format!("invalid invoke json: {e}")),
+        Err(e) => return err_response(e),
     };
 
     if env.api_version != API_VERSION {
         return err_response("unsupported apiVersion");
+    }
+
+    if sc_types::is_in_host_callback()
+        && matches!(
+            env.method.as_str(),
+            "runXray"
+                | "stopXray"
+                | "testXray"
+                | "getXrayState"
+                | "shedConns"
+                | "pingBatch"
+                | "pingBatchStart"
+        )
+    {
+        return err_response("cannot invoke engine control method from inside a host callback");
     }
 
     let g = match globals() {
@@ -335,12 +516,40 @@ pub fn dispatch_json(req_str: &str) -> String {
     match env.method.as_str() {
         "xrayVersion" => ok_response(json!({ "version": ENGINE_COMPAT_VERSION })),
 
+        "releaseMemory" => {
+            relieve_malloc_pressure();
+            ok_response(json!({}))
+        }
+
+        "countGeoData" => {
+            let payload: CountGeoDataPayload = match decode_payload(&env.payload) {
+                Ok(p) => p,
+                Err(e) => return err_response(e),
+            };
+            if payload.dat_dir.trim().is_empty() {
+                return err_response("missing datDir");
+            }
+            match sc_router::geodata::count_geo_data_file(
+                std::path::Path::new(payload.dat_dir.trim()),
+                &payload.name,
+                &payload.geo_type,
+            ) {
+                Ok(()) => ok_response(json!({})),
+                Err(e) => err_response(e.to_string()),
+            }
+        }
+
         "getXrayState" => {
             let guard = g.core_mu.lock();
             ok_response(json!({ "running": guard.is_some() }))
         }
 
         "runXray" => {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return err_response(
+                    "cannot invoke blocking engine method from an async runtime thread",
+                );
+            }
             let payload: XrayJsonPayload = match decode_payload(&env.payload) {
                 Ok(p) => p,
                 Err(e) => return err_response(e),
@@ -378,18 +587,42 @@ pub fn dispatch_json(req_str: &str) -> String {
         }
 
         "stopXray" => {
+            if let Ok(cur) = tokio::runtime::Handle::try_current()
+                && cur.id() == g.runtime.handle().id()
+            {
+                return err_response(
+                    "cannot invoke blocking engine method from an async runtime thread",
+                );
+            }
             let mut guard = g.core_mu.lock();
             *g.active_instance.write() = None;
             g.health.on_instance_stop();
             if let Some(inst) = guard.take() {
-                g.runtime.block_on(inst.shutdown());
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let _ = std::thread::Builder::new()
+                        .name("sc-stop-bridge".into())
+                        .spawn(move || g.runtime.block_on(inst.shutdown()))
+                        .and_then(|h| {
+                            h.join()
+                                .map_err(|_| std::io::Error::other("stopXray bridge panicked"))
+                        });
+                } else {
+                    g.runtime.block_on(inst.shutdown());
+                }
+                drop(guard);
+                relieve_malloc_pressure();
+            } else {
+                drop(guard);
             }
-            drop(guard);
-            relieve_malloc_pressure();
             ok_response(json!({}))
         }
 
         "testXray" => {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return err_response(
+                    "cannot invoke blocking engine method from an async runtime thread",
+                );
+            }
             let payload: XrayJsonPayload = match decode_payload(&env.payload) {
                 Ok(p) => p,
                 Err(e) => return err_response(e),
@@ -504,10 +737,11 @@ pub fn dispatch_json(req_str: &str) -> String {
         }
 
         "pingBatchStart" => {
-            let req: PingBatchRequest = match serde_json::from_str(env.payload.get()) {
-                Ok(r) => r,
-                Err(e) => return err_response(format!("invalid pingBatchStart payload: {e}")),
-            };
+            let req: PingBatchRequest =
+                match decode_required_payload(&env.payload, "pingBatchStart") {
+                    Ok(r) => r,
+                    Err(e) => return err_response(e),
+                };
             match g.ping_streams.start_batch(g.runtime.handle(), req) {
                 Ok(()) => ok_response(json!({})),
                 Err(e) => err_response(e),
@@ -529,9 +763,14 @@ pub fn dispatch_json(req_str: &str) -> String {
         }
 
         "pingBatch" => {
-            let req: PingBatchRequest = match serde_json::from_str(env.payload.get()) {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return err_response(
+                    "cannot invoke blocking engine method from an async runtime thread",
+                );
+            }
+            let req: PingBatchRequest = match decode_required_payload(&env.payload, "pingBatch") {
                 Ok(r) => r,
-                Err(e) => return err_response(format!("invalid pingBatch payload: {e}")),
+                Err(e) => return err_response(e),
             };
             let url = match validate_ping_batch(&req) {
                 Ok(u) => u,
@@ -544,10 +783,11 @@ pub fn dispatch_json(req_str: &str) -> String {
         }
 
         "pingStreamStart" => {
-            let req: PingStreamStartRequest = match serde_json::from_str(env.payload.get()) {
-                Ok(r) => r,
-                Err(e) => return err_response(format!("invalid pingStreamStart payload: {e}")),
-            };
+            let req: PingStreamStartRequest =
+                match decode_required_payload(&env.payload, "pingStreamStart") {
+                    Ok(r) => r,
+                    Err(e) => return err_response(e),
+                };
             match g.ping_streams.start(g.runtime.handle(), req) {
                 Ok(id) => ok_response(json!({ "id": id })),
                 Err(e) => err_response(e),

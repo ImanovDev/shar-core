@@ -205,6 +205,59 @@ pub trait DnsResolver: Send + Sync + 'static {
     }
 }
 
+/// Iteratively drop a `serde_json::Value` tree using an explicit heap stack so deeply nested
+/// arrays or objects cannot overflow small mobile thread stacks (e.g. 128 KiB).
+pub fn drop_value_iterative(val: serde_json::Value) {
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            serde_json::Value::Array(arr) => {
+                stack.extend(arr);
+            }
+            serde_json::Value::Object(map) => {
+                for (_, v) in map {
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+thread_local! {
+    static HOST_CALLBACK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII guard marking that the current thread is executing inside a host-provided callback
+/// (such as `VpnService.protect(fd)`). Automatically decrements depth on drop, including unwinds.
+pub struct HostCallbackGuard {
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for HostCallbackGuard {
+    fn drop(&mut self) {
+        HOST_CALLBACK_DEPTH.with(|c| {
+            let cur = c.get();
+            c.set(cur.saturating_sub(1));
+        });
+    }
+}
+
+/// Enter a host callback scope on the current thread. Reentrant entries nest safely.
+#[inline]
+pub fn enter_host_callback() -> HostCallbackGuard {
+    HOST_CALLBACK_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+    HostCallbackGuard {
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Returns `true` when the current thread is currently executing inside a host callback.
+#[inline]
+pub fn is_in_host_callback() -> bool {
+    HOST_CALLBACK_DEPTH.with(|c| c.get() > 0)
+}
+
 /// Callback registered by mobile host sandboxes (such as Android `VpnService.protect(int fd)`)
 /// to exempt outbound physical sockets from routing back into the active TUN interface.
 pub type SocketProtector = Arc<dyn Fn(i32) -> bool + Send + Sync>;
@@ -216,6 +269,9 @@ static BOOTSTRAP_DNS_SERVERS: parking_lot::RwLock<Vec<SocketAddr>> =
 
 /// Install or clear the global outbound socket protector callback.
 pub fn set_socket_protector(protector: Option<SocketProtector>) {
+    if is_in_host_callback() {
+        return;
+    }
     *SOCKET_PROTECTOR.write() = protector;
 }
 
@@ -228,13 +284,14 @@ pub fn has_socket_protector() -> bool {
 /// Exempt `fd` via the registered `SocketProtector`, returning `PermissionDenied` if rejected.
 pub fn protect_socket_fd(fd: i32) -> io::Result<()> {
     let maybe_prot = SOCKET_PROTECTOR.read().clone();
-    if let Some(prot) = maybe_prot
-        && !prot(fd)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("socket protector rejected fd {fd}"),
-        ));
+    if let Some(prot) = maybe_prot {
+        let _guard = enter_host_callback();
+        if !prot(fd) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("socket protector rejected fd {fd}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -271,6 +328,9 @@ fn parse_single_dns_endpoint(raw: &str) -> Option<SocketAddr> {
 /// Configure one or more comma/whitespace-separated physical bootstrap DNS endpoints
 /// (e.g. `"192.168.1.1:53"` or `"8.8.8.8"`) used by `SystemDnsResolver` over protected sockets.
 pub fn set_bootstrap_dns(endpoint: Option<&str>) {
+    if is_in_host_callback() {
+        return;
+    }
     let mut parsed = Vec::new();
     if let Some(raw) = endpoint {
         for part in raw.split([',', ';', ' ']) {
@@ -286,6 +346,9 @@ pub fn set_bootstrap_dns(endpoint: Option<&str>) {
 
 /// Clear any custom bootstrap DNS endpoints configured via [`set_bootstrap_dns`].
 pub fn reset_bootstrap_dns() {
+    if is_in_host_callback() {
+        return;
+    }
     BOOTSTRAP_DNS_SERVERS.write().clear();
 }
 
@@ -347,7 +410,62 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     }
 }
 
-fn parse_simple_dns_ips(pkt: &[u8], expected_txid: u16) -> Option<(bool, u16, Vec<IpAddr>)> {
+fn decode_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut pos = start;
+    let mut next_pos: Option<usize> = None;
+    let mut jumps = 0usize;
+    loop {
+        let b = *pkt.get(pos)?;
+        if b == 0 {
+            let end = next_pos.unwrap_or(pos + 1);
+            return Some((out, end));
+        }
+        if (b & 0xc0) == 0xc0 {
+            let b2 = *pkt.get(pos + 1)?;
+            if next_pos.is_none() {
+                next_pos = Some(pos + 2);
+            }
+            let ptr = (((b & 0x3f) as usize) << 8) | (b2 as usize);
+            if ptr >= pkt.len() {
+                return None;
+            }
+            pos = ptr;
+            jumps += 1;
+            if jumps > 128 {
+                return None;
+            }
+            continue;
+        }
+        if (b & 0xc0) != 0 {
+            return None;
+        }
+        let len = b as usize;
+        let label_start = pos + 1;
+        let label_end = label_start.checked_add(len)?;
+        let label_bytes = pkt.get(label_start..label_end)?;
+        let label = std::str::from_utf8(label_bytes).ok()?;
+        if !out.is_empty() {
+            out.push('.');
+        }
+        if out.len() + label.len() > 255 {
+            return None;
+        }
+        out.push_str(label);
+        pos = label_end;
+        jumps += 1;
+        if jumps > 128 {
+            return None;
+        }
+    }
+}
+
+fn parse_simple_dns_ips(
+    pkt: &[u8],
+    expected_txid: u16,
+    expected_host: &str,
+    expected_qtype: u16,
+) -> Option<(bool, u16, Vec<IpAddr>)> {
     if pkt.len() < 12 {
         return None;
     }
@@ -362,13 +480,33 @@ fn parse_simple_dns_ips(pkt: &[u8], expected_txid: u16) -> Option<(bool, u16, Ve
     let rcode = flags & 0x000f;
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    if qdcount == 0 {
+        return None;
+    }
 
+    let expected_norm = expected_host.trim().trim_end_matches('.');
     let mut pos = 12usize;
-    for _ in 0..qdcount {
-        pos = skip_dns_name(pkt, pos)?;
-        pos = pos.checked_add(4)?;
-        if pos > pkt.len() {
-            return None;
+    for idx in 0..qdcount {
+        if idx == 0 {
+            let (qname, after_name) = decode_dns_name(pkt, pos)?;
+            if !qname.eq_ignore_ascii_case(expected_norm) {
+                return None;
+            }
+            if after_name + 4 > pkt.len() {
+                return None;
+            }
+            let resp_qtype = u16::from_be_bytes([pkt[after_name], pkt[after_name + 1]]);
+            let resp_qclass = u16::from_be_bytes([pkt[after_name + 2], pkt[after_name + 3]]);
+            if resp_qtype != expected_qtype || resp_qclass != 1 {
+                return None;
+            }
+            pos = after_name + 4;
+        } else {
+            pos = skip_dns_name(pkt, pos)?;
+            pos = pos.checked_add(4)?;
+            if pos > pkt.len() {
+                return None;
+            }
         }
     }
     if rcode != 0 {
@@ -408,15 +546,12 @@ async fn query_protected_bootstrap_single(
     server: SocketAddr,
     host: &str,
     qtype: u16,
+    deadline: tokio::time::Instant,
 ) -> Result<Vec<IpAddr>> {
     use std::os::fd::AsRawFd;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let txid = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u16)
-        .unwrap_or(0x4242))
-        ^ qtype;
+    let txid: u16 = rand::random();
     let query = encode_simple_dns_query(txid, host, qtype)?;
 
     let bind_addr = if server.is_ipv6() {
@@ -424,30 +559,42 @@ async fn query_protected_bootstrap_single(
     } else {
         SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
     };
-    let udp_attempt: Option<Result<(bool, u16, Vec<IpAddr>)>> = match std::net::UdpSocket::bind(bind_addr) {
-        Ok(std_udp) => {
-            std_udp.set_nonblocking(true).map_err(ScError::Io)?;
-            // Fail closed immediately if SocketProtector rejects the fd!
-            protect_socket_for_target(std_udp.as_raw_fd(), Some(server.ip())).map_err(ScError::Io)?;
-            let udp = tokio::net::UdpSocket::from_std(std_udp).map_err(ScError::Io)?;
-            let res = tokio::time::timeout(std::time::Duration::from_millis(2_000), async {
-                udp.send_to(&query, server).await.map_err(ScError::Io)?;
-                let mut buf = [0u8; 2048];
-                loop {
-                    let (n, _) = udp.recv_from(&mut buf).await.map_err(ScError::Io)?;
-                    if let Some(parsed) = parse_simple_dns_ips(&buf[..n], txid) {
-                        return Ok::<(bool, u16, Vec<IpAddr>), ScError>(parsed);
+    let udp_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(std::time::Duration::from_millis(2_000));
+    if udp_budget.is_zero() {
+        return Err(ScError::Timeout);
+    }
+
+    let udp_attempt: Option<Result<(bool, u16, Vec<IpAddr>)>> =
+        match std::net::UdpSocket::bind(bind_addr) {
+            Ok(std_udp) => {
+                std_udp.set_nonblocking(true).map_err(ScError::Io)?;
+                // Fail closed immediately if SocketProtector rejects the fd!
+                protect_socket_for_target(std_udp.as_raw_fd(), Some(server.ip()))
+                    .map_err(ScError::Io)?;
+                let udp = tokio::net::UdpSocket::from_std(std_udp).map_err(ScError::Io)?;
+                let res = tokio::time::timeout(udp_budget, async {
+                    udp.send_to(&query, server).await.map_err(ScError::Io)?;
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let (n, from_addr) = udp.recv_from(&mut buf).await.map_err(ScError::Io)?;
+                        if from_addr != server {
+                            continue;
+                        }
+                        if let Some(parsed) = parse_simple_dns_ips(&buf[..n], txid, host, qtype) {
+                            return Ok::<(bool, u16, Vec<IpAddr>), ScError>(parsed);
+                        }
                     }
+                })
+                .await;
+                match res {
+                    Ok(inner) => Some(inner),
+                    Err(_) => Some(Err(ScError::Timeout)),
                 }
-            })
-            .await;
-            match res {
-                Ok(inner) => Some(inner),
-                Err(_) => Some(Err(ScError::Timeout)),
             }
-        }
-        Err(_) => None,
-    };
+            Err(_) => None,
+        };
 
     if let Some(Ok((false, rcode, ips))) = udp_attempt {
         if rcode != 0 && rcode != 3 {
@@ -459,13 +606,20 @@ async fn query_protected_bootstrap_single(
     }
     // Otherwise (UDP unavailable, UDP blocked/timed out, or TC=1 truncated): retry over protected TCP.
 
+    let tcp_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(std::time::Duration::from_millis(3_000));
+    if tcp_budget.is_zero() {
+        return Err(ScError::Timeout);
+    }
+
     let tcp_sock = if server.is_ipv6() {
         tokio::net::TcpSocket::new_v6().map_err(ScError::Io)?
     } else {
         tokio::net::TcpSocket::new_v4().map_err(ScError::Io)?
     };
     protect_socket_for_target(tcp_sock.as_raw_fd(), Some(server.ip())).map_err(ScError::Io)?;
-    tokio::time::timeout(std::time::Duration::from_millis(3_000), async {
+    tokio::time::timeout(tcp_budget, async {
         let mut stream = tcp_sock.connect(server).await.map_err(ScError::Io)?;
         let qlen = (query.len() as u16).to_be_bytes();
         stream.write_all(&qlen).await.map_err(ScError::Io)?;
@@ -479,7 +633,7 @@ async fn query_protected_bootstrap_single(
         let rlen = u16::from_be_bytes(rlen_buf) as usize;
         let mut rbuf = vec![0u8; rlen];
         stream.read_exact(&mut rbuf).await.map_err(ScError::Io)?;
-        match parse_simple_dns_ips(&rbuf, txid) {
+        match parse_simple_dns_ips(&rbuf, txid, host, qtype) {
             Some((_, rcode, ips)) if rcode == 0 || rcode == 3 => Ok(ips),
             Some((_, rcode, _)) => Err(ScError::Dns(format!(
                 "bootstrap dns {server} tcp returned rcode {rcode}"
@@ -495,51 +649,75 @@ async fn query_protected_bootstrap_single(
 
 #[cfg(unix)]
 async fn resolve_via_protected_bootstrap(host: &str) -> Result<Vec<IpAddr>> {
-    let mut servers = bootstrap_dns_servers();
-    for fallback in [
-        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53),
-        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 53),
-    ] {
-        if !servers.contains(&fallback) {
-            servers.push(fallback);
-        }
-    }
+    let configured = bootstrap_dns_servers();
+    let (servers, max_attempts_per_server) = if configured.is_empty() {
+        (
+            vec![
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 53),
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 53),
+            ],
+            1usize,
+        )
+    } else {
+        let attempts = if configured.len() == 1 { 2 } else { 1 };
+        (configured, attempts)
+    };
 
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(16);
     let mut last_err = None;
     for srv in servers {
-        let (a_res, aaaa_res) = tokio::join!(
-            query_protected_bootstrap_single(srv, host, 1),
-            query_protected_bootstrap_single(srv, host, 28),
-        );
-        let mut combined = Vec::new();
-        let mut any_authoritative_ok = false;
-        if let Ok(v4s) = a_res {
-            any_authoritative_ok = true;
-            for ip in v4s {
-                if !combined.contains(&ip) {
-                    combined.push(ip);
+        for _attempt in 0..max_attempts_per_server {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(last_err.unwrap_or(ScError::Timeout));
+            }
+            let (a_res, aaaa_res) = tokio::join!(
+                query_protected_bootstrap_single(srv, host, 1, deadline),
+                query_protected_bootstrap_single(srv, host, 28, deadline),
+            );
+            let mut combined = Vec::new();
+            let mut any_authoritative_ok = false;
+            let mut retryable = false;
+            if let Ok(v4s) = a_res {
+                any_authoritative_ok = true;
+                for ip in v4s {
+                    if !combined.contains(&ip) {
+                        combined.push(ip);
+                    }
+                }
+            } else if let Err(e) = a_res {
+                if matches!(e, ScError::Timeout)
+                    || matches!(e, ScError::Io(ref io_e) if io_e.kind() != io::ErrorKind::PermissionDenied)
+                {
+                    retryable = true;
+                }
+                last_err = Some(e);
+            }
+            if let Ok(v6s) = aaaa_res {
+                any_authoritative_ok = true;
+                for ip in v6s {
+                    if !combined.contains(&ip) {
+                        combined.push(ip);
+                    }
+                }
+            } else if let Err(e) = aaaa_res {
+                if matches!(e, ScError::Timeout)
+                    || matches!(e, ScError::Io(ref io_e) if io_e.kind() != io::ErrorKind::PermissionDenied)
+                {
+                    retryable = true;
+                }
+                if last_err.is_none() {
+                    last_err = Some(e);
                 }
             }
-        } else if let Err(e) = a_res {
-            last_err = Some(e);
-        }
-        if let Ok(v6s) = aaaa_res {
-            any_authoritative_ok = true;
-            for ip in v6s {
-                if !combined.contains(&ip) {
-                    combined.push(ip);
-                }
+            if !combined.is_empty() {
+                return Ok(combined);
             }
-        } else if last_err.is_none()
-            && let Err(e) = aaaa_res
-        {
-            last_err = Some(e);
-        }
-        if !combined.is_empty() {
-            return Ok(combined);
-        }
-        if any_authoritative_ok {
-            return Err(ScError::Dns(format!("no addresses resolved for {host}")));
+            if any_authoritative_ok {
+                return Err(ScError::Dns(format!("no addresses resolved for {host}")));
+            }
+            if !retryable {
+                break;
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| ScError::Dns(format!("no addresses resolved for {host}"))))
@@ -554,6 +732,20 @@ impl DnsResolver for SystemDnsResolver {
         let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = clean.parse::<IpAddr>() {
             return Ok(vec![ip]);
+        }
+        let domain_norm = clean.trim_end_matches('.');
+        if domain_norm.eq_ignore_ascii_case("onion")
+            || domain_norm.to_ascii_lowercase().ends_with(".onion")
+        {
+            return Err(ScError::Dns(
+                "refusing to resolve .onion domain via DNS".into(),
+            ));
+        }
+        if domain_norm.eq_ignore_ascii_case("localhost") {
+            return Ok(vec![
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ]);
         }
         #[cfg(unix)]
         if has_socket_protector() || !BOOTSTRAP_DNS_SERVERS.read().is_empty() {

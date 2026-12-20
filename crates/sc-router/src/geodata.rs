@@ -1,6 +1,6 @@
 //! GeoIP / GeoSite / `filter.dat` streaming `.dat` loader and low-RAM domain & CIDR matchers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -399,6 +399,141 @@ pub fn list_dat_codes(path: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(codes)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeoDataCodeCount {
+    code: String,
+    rule_count: usize,
+}
+
+#[derive(serde::Serialize)]
+struct GeoDataCountsFile {
+    codes: Vec<GeoDataCodeCount>,
+}
+
+/// Stream-read `<dat_dir>/<name>.dat`, count rules per category code (and per `code@attr`
+/// attribute for `"domain"` files), and write `<dat_dir>/<name>.json` sorted lexicographically.
+pub fn count_geo_data_file(dat_dir: &Path, name: &str, geo_type: &str) -> Result<()> {
+    let raw_type = geo_type.trim().to_ascii_lowercase();
+    let raw_name = name.trim();
+    let stripped_name = if raw_name.len() >= 4
+        && raw_name[raw_name.len() - 4..].eq_ignore_ascii_case(".dat")
+    {
+        &raw_name[..raw_name.len() - 4]
+    } else {
+        raw_name
+    };
+
+    let resolved_type = if raw_type.is_empty() {
+        if stripped_name.eq_ignore_ascii_case("geoip") {
+            "ip"
+        } else {
+            "domain"
+        }
+    } else if raw_type == "ip" || raw_type == "domain" {
+        raw_type.as_str()
+    } else {
+        return Err(ScError::Config(format!(
+            "unsupported geoType '{geo_type}' (expected 'ip' or 'domain')"
+        )));
+    };
+
+    let resolved_name = if raw_name.is_empty() {
+        if resolved_type == "ip" {
+            "geoip"
+        } else {
+            "geosite"
+        }
+    } else {
+        stripped_name
+    };
+
+    if resolved_name.is_empty()
+        || resolved_name.contains('/')
+        || resolved_name.contains('\\')
+        || resolved_name.contains("..")
+        || resolved_name.contains('\0')
+    {
+        return Err(ScError::Config(format!(
+            "invalid geodata name '{name}'"
+        )));
+    }
+    let mut comps = Path::new(resolved_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(ScError::Config(format!(
+                "invalid geodata name '{name}'"
+            )));
+        }
+    }
+
+    let dat_filename = format!("{resolved_name}.dat");
+    let dat_path = dat_dir.join(&dat_filename);
+    let json_path = dat_dir.join(format!("{resolved_name}.json"));
+
+    let file = File::open(&dat_path)
+        .map_err(|e| ScError::Config(format!("failed to open {dat_filename}: {e}")))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    while let Some((tag, _)) = read_raw_varint(&mut reader)
+        .map_err(|e| ScError::Config(format!("failed reading {dat_filename}: {e}")))?
+    {
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_num != 1 || wire_type != 2 {
+            skip_wire_field(&mut reader, wire_type)
+                .map_err(|e| ScError::Config(format!("corrupt {dat_filename}: {e}")))?;
+            continue;
+        }
+        let (entry_len_u64, _) = read_raw_varint(&mut reader)
+            .map_err(|e| ScError::Config(format!("corrupt {dat_filename}: {e}")))?
+            .ok_or_else(|| ScError::Config(format!("unexpected EOF in {dat_filename}")))?;
+        let entry_len = usize::try_from(entry_len_u64)
+            .map_err(|_| ScError::Config(format!("oversized entry in {dat_filename}")))?;
+        let mut entry_buf = vec![0u8; entry_len];
+        reader
+            .read_exact(&mut entry_buf)
+            .map_err(|e| ScError::Config(format!("unexpected EOF in {dat_filename}: {e}")))?;
+
+        if resolved_type == "ip" {
+            let entry = GeoIp::decode(entry_buf.as_slice())
+                .map_err(|e| ScError::Config(format!("failed to decode geoip entry: {e}")))?;
+            let code = entry.code.to_uppercase();
+            *counts.entry(code).or_insert(0) += entry.cidr.len();
+        } else {
+            let entry = GeoSite::decode(entry_buf.as_slice())
+                .map_err(|e| ScError::Config(format!("failed to decode geosite entry: {e}")))?;
+            *counts.entry(entry.code.clone()).or_insert(0) += entry.domain.len();
+            for dom in &entry.domain {
+                if dom.attribute.is_empty() {
+                    continue;
+                }
+                let mut seen_attrs = HashSet::new();
+                for attr in &dom.attribute {
+                    if !attr.key.is_empty() && seen_attrs.insert(attr.key.as_str()) {
+                        let attr_code = format!("{}@{}", entry.code, attr.key);
+                        *counts.entry(attr_code).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let payload = GeoDataCountsFile {
+        codes: counts
+            .into_iter()
+            .map(|(code, rule_count)| GeoDataCodeCount { code, rule_count })
+            .collect(),
+    };
+    let encoded = serde_json::to_vec(&payload)
+        .map_err(|e| ScError::Config(format!("failed to encode geodata counts json: {e}")))?;
+    std::fs::write(&json_path, encoded)
+        .map_err(|e| ScError::Config(format!("failed to write {}: {e}", json_path.display())))?;
+    Ok(())
 }
 
 /// Parse `<code_with_attrs>` (e.g. `"category-ads-all@ads@cn"`) into `(UPPER_CODE, vec!["ads", "cn"])`.

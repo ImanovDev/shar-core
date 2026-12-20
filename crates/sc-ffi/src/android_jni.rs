@@ -15,7 +15,34 @@ use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::jstring;
 use jni::JavaVM;
 
-use crate::{dispatch_json, err_response};
+use crate::{MAX_DNS_ENDPOINT_BYTES, MAX_INVOKE_JSON_BYTES, dispatch_json, err_response};
+
+fn jni_string_exceeds_limit(env: &JNIEnv<'_>, s: &JString<'_>, max_bytes: usize) -> bool {
+    let raw_env = env.get_raw();
+    let raw_str = s.as_raw();
+    if raw_env.is_null() || raw_str.is_null() {
+        return false;
+    }
+    unsafe {
+        let vtable = *raw_env;
+        if vtable.is_null() {
+            return false;
+        }
+        if let Some(get_len) = (*vtable).GetStringLength {
+            let utf16_len = get_len(raw_env, raw_str);
+            if utf16_len < 0 || (utf16_len as usize) > max_bytes {
+                return true;
+            }
+        }
+        if let Some(get_utf_len) = (*vtable).GetStringUTFLength {
+            let utf8_len = get_utf_len(raw_env, raw_str);
+            if utf8_len < 0 || (utf8_len as usize) > max_bytes {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn fallback_error_jstring(env: &mut JNIEnv<'_>, msg: &str) -> jstring {
     let payload = err_response(msg);
@@ -34,6 +61,12 @@ pub extern "system" fn Java_dev_imanov_sharcore_SharCore_nativeInvoke<'local>(
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         if request_json.is_null() {
             return fallback_error_jstring(&mut env, "request is null");
+        }
+        if jni_string_exceeds_limit(&env, &request_json, MAX_INVOKE_JSON_BYTES) {
+            return fallback_error_jstring(
+                &mut env,
+                "invoke request exceeds the 16 MiB size limit",
+            );
         }
         let req_str: String = match env.get_string(&request_json) {
             Ok(js) => js.into(),
@@ -59,6 +92,9 @@ pub extern "system" fn Java_dev_imanov_sharcore_SharCore_nativeRegisterProtector
     protector: JObject<'local>,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        if sc_types::is_in_host_callback() {
+            return;
+        }
         if protector.is_null() {
             sc_types::set_socket_protector(None);
             return;
@@ -97,6 +133,9 @@ pub extern "system" fn Java_dev_imanov_sharcore_SharCore_nativeClearProtector<'l
     _class: JClass<'local>,
 ) {
     let _ = catch_unwind(|| {
+        if sc_types::is_in_host_callback() {
+            return;
+        }
         sc_types::set_socket_protector(None);
     });
 }
@@ -108,8 +147,14 @@ pub extern "system" fn Java_dev_imanov_sharcore_SharCore_nativeSetDns<'local>(
     endpoint: JString<'local>,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        if sc_types::is_in_host_callback() {
+            return;
+        }
         if endpoint.is_null() {
             sc_types::reset_bootstrap_dns();
+            return;
+        }
+        if jni_string_exceeds_limit(&env, &endpoint, MAX_DNS_ENDPOINT_BYTES) {
             return;
         }
         if let Ok(js) = env.get_string(&endpoint) {
@@ -125,6 +170,9 @@ pub extern "system" fn Java_dev_imanov_sharcore_SharCore_nativeResetDns<'local>(
     _class: JClass<'local>,
 ) {
     let _ = catch_unwind(|| {
+        if sc_types::is_in_host_callback() {
+            return;
+        }
         sc_types::reset_bootstrap_dns();
     });
 }
