@@ -103,6 +103,7 @@ pub struct TrojanTcpStream {
     send_buf: BytesMut,
     pending_payload_ack: usize,
     flush_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    header_read_waker: Option<std::task::Waker>,
 }
 
 impl TrojanTcpStream {
@@ -113,6 +114,7 @@ impl TrojanTcpStream {
             send_buf: BytesMut::new(),
             pending_payload_ack: 0,
             flush_timer: None,
+            header_read_waker: None,
         }
     }
 
@@ -120,6 +122,9 @@ impl TrojanTcpStream {
         if !self.pending_header.is_empty() {
             self.send_buf = std::mem::take(&mut self.pending_header);
             self.flush_timer = None;
+            if let Some(w) = self.header_read_waker.take() {
+                w.wake();
+            }
         }
     }
 
@@ -159,6 +164,7 @@ impl AsyncRead for TrojanTcpStream {
             if timer.as_mut().poll(cx).is_ready() {
                 self.commit_hdr_only_if_uncommitted();
             } else {
+                self.header_read_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
         }
@@ -196,6 +202,9 @@ impl AsyncWrite for TrojanTcpStream {
             combined.extend_from_slice(&buf[..coalesce_n]);
             self.pending_header = BytesMut::new();
             self.flush_timer = None;
+            if let Some(w) = self.header_read_waker.take() {
+                w.wake();
+            }
             self.send_buf = combined;
             self.pending_payload_ack = coalesce_n;
         }

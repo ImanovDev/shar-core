@@ -557,6 +557,7 @@ pub struct VisionStream {
     // Uplink state
     pending_vless_header: Option<Vec<u8>>,
     camouflage_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    header_read_waker: Option<std::task::Waker>,
     write_once_uuid: Option<[u8; 16]>,
     is_padding: bool,
     uplink_tracker: UplinkRecordTracker,
@@ -594,6 +595,7 @@ impl VisionStream {
                 Some(vless_request_header)
             },
             camouflage_timer: None,
+            header_read_waker: None,
             write_once_uuid: Some(user_uuid),
             is_padding: true,
             uplink_tracker: UplinkRecordTracker::default(),
@@ -656,6 +658,9 @@ impl VisionStream {
     fn encode_uplink_payload(&mut self, payload: &[u8]) {
         if let Some(hdr) = self.pending_vless_header.take() {
             self.camouflage_timer = None;
+            if let Some(w) = self.header_read_waker.take() {
+                w.wake();
+            }
             self.write_buf.extend_from_slice(&hdr);
         }
 
@@ -795,6 +800,9 @@ impl VisionStream {
     fn encode_empty_camouflage(&mut self) {
         if let Some(hdr) = self.pending_vless_header.take() {
             self.camouflage_timer = None;
+            if let Some(w) = self.header_read_waker.take() {
+                w.wake();
+            }
             self.write_buf.extend_from_slice(&hdr);
             if self.is_padding {
                 let framed = xtls_padding(
@@ -1041,6 +1049,7 @@ impl AsyncRead for VisionStream {
                 if timer.as_mut().poll(cx).is_ready() {
                     self.encode_empty_camouflage();
                 } else {
+                    self.header_read_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
             }

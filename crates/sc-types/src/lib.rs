@@ -6,6 +6,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -266,6 +267,7 @@ static SOCKET_PROTECTOR: parking_lot::RwLock<Option<SocketProtector>> =
     parking_lot::RwLock::new(None);
 static BOOTSTRAP_DNS_SERVERS: parking_lot::RwLock<Vec<SocketAddr>> =
     parking_lot::RwLock::new(Vec::new());
+static BOOTSTRAP_DNS_INVALID: AtomicBool = AtomicBool::new(false);
 
 /// Install or clear the global outbound socket protector callback.
 pub fn set_socket_protector(protector: Option<SocketProtector>) {
@@ -331,17 +333,29 @@ pub fn set_bootstrap_dns(endpoint: Option<&str>) {
     if is_in_host_callback() {
         return;
     }
+    let Some(raw) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
+        reset_bootstrap_dns();
+        return;
+    };
     let mut parsed = Vec::new();
-    if let Some(raw) = endpoint {
-        for part in raw.split([',', ';', ' ']) {
-            if let Some(sa) = parse_single_dns_endpoint(part)
-                && !parsed.contains(&sa)
-            {
-                parsed.push(sa);
-            }
+    for part in raw.split([',', ';', ' ']) {
+        if let Some(sa) = parse_single_dns_endpoint(part)
+            && !parsed.contains(&sa)
+        {
+            parsed.push(sa);
         }
     }
-    *BOOTSTRAP_DNS_SERVERS.write() = parsed;
+    let mut guard = BOOTSTRAP_DNS_SERVERS.write();
+    if parsed.is_empty() {
+        // Non-empty unparseable input: preserve any previously configured valid servers;
+        // if none were configured yet, fail closed rather than silently falling back to OS/public DNS.
+        if guard.is_empty() {
+            BOOTSTRAP_DNS_INVALID.store(true, Ordering::Release);
+        }
+    } else {
+        BOOTSTRAP_DNS_INVALID.store(false, Ordering::Release);
+        *guard = parsed;
+    }
 }
 
 /// Clear any custom bootstrap DNS endpoints configured via [`set_bootstrap_dns`].
@@ -349,7 +363,9 @@ pub fn reset_bootstrap_dns() {
     if is_in_host_callback() {
         return;
     }
-    BOOTSTRAP_DNS_SERVERS.write().clear();
+    let mut guard = BOOTSTRAP_DNS_SERVERS.write();
+    guard.clear();
+    BOOTSTRAP_DNS_INVALID.store(false, Ordering::Release);
 }
 
 /// Snapshot currently configured custom bootstrap DNS servers.
@@ -746,6 +762,11 @@ impl DnsResolver for SystemDnsResolver {
                 IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             ]);
+        }
+        if BOOTSTRAP_DNS_INVALID.load(Ordering::Acquire) {
+            return Err(ScError::Dns(
+                "invalid custom bootstrap DNS endpoint configured".into(),
+            ));
         }
         #[cfg(unix)]
         if has_socket_protector() || !BOOTSTRAP_DNS_SERVERS.read().is_empty() {

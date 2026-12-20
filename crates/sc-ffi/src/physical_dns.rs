@@ -1,7 +1,7 @@
 //! Physical network interface validation and Apple `<dns_sd.h>` (`DNSServiceGetAddrInfo`)
 //! interface-scoped DNS resolver (`PhysicalInterfaceDnsResolver`).
 
-use sc_types::{DnsResolver, HostOverride, Result, ScError};
+use sc_types::DnsResolver;
 
 /// Maximum unique IP addresses returned by a single physical interface DNS lookup.
 pub const MAX_PHYSICAL_DNS_IPS: usize = 16;
@@ -64,6 +64,7 @@ pub fn build_probe_dns_resolver(
 mod apple_dnssd {
     use super::*;
     use async_trait::async_trait;
+    use sc_types::{HostOverride, Result, ScError};
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -179,15 +180,15 @@ mod apple_dnssd {
                 return;
             }
 
-            let family = unsafe { i32::from((*address).sa_family) };
+            let family = unsafe { i32::from(std::ptr::addr_of!((*address).sa_family).read_unaligned()) };
             let maybe_ip = match family {
                 libc::AF_INET => {
-                    let sin = unsafe { &*address.cast::<libc::sockaddr_in>() };
+                    let sin = unsafe { std::ptr::read_unaligned(address.cast::<libc::sockaddr_in>()) };
                     ctx.got_v4 = true;
                     Some(IpAddr::V4(Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes())))
                 }
                 libc::AF_INET6 => {
-                    let sin6 = unsafe { &*address.cast::<libc::sockaddr_in6>() };
+                    let sin6 = unsafe { std::ptr::read_unaligned(address.cast::<libc::sockaddr_in6>()) };
                     ctx.got_v6 = true;
                     Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
                 }
@@ -273,6 +274,11 @@ mod apple_dnssd {
                 break;
             }
             if prc == 0 {
+                break;
+            }
+
+            if (pfd.revents & libc::POLLNVAL) != 0 {
+                ctx.fatal_err.get_or_insert(-1);
                 break;
             }
 
@@ -411,6 +417,14 @@ mod apple_dnssd {
                 .map_err(|_| ScError::Dns(format!("invalid hostname '{host}'")))?;
             let iface_name = self.interface.clone();
             let timeout = self.timeout;
+
+            static PHYSICAL_DNS_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+                std::sync::OnceLock::new();
+            let sem = PHYSICAL_DNS_SEM.get_or_init(|| tokio::sync::Semaphore::new(8));
+            let _permit = tokio::time::timeout(timeout, sem.acquire())
+                .await
+                .map_err(|_| ScError::Timeout)?
+                .map_err(|_| ScError::Dns("physical dns semaphore closed".into()))?;
 
             tokio::task::spawn_blocking(move || {
                 query_dnssd_addrinfo(if_index, &iface_name, &c_host, timeout)

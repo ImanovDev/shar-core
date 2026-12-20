@@ -45,10 +45,18 @@ fn jni_string_exceeds_limit(env: &JNIEnv<'_>, s: &JString<'_>, max_bytes: usize)
 }
 
 fn fallback_error_jstring(env: &mut JNIEnv<'_>, msg: &str) -> jstring {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
     let payload = err_response(msg);
     match env.new_string(payload) {
         Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            std::ptr::null_mut()
+        }
     }
 }
 

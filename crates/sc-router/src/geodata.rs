@@ -210,6 +210,10 @@ fn skip_wire_field<R: Read + Seek>(r: &mut R, wire_type: u64) -> std::io::Result
     }
 }
 
+/// Hard upper bound (64 MiB) on any single protobuf `GeoIP` / `GeoSite` entry in a `.dat` file,
+/// preventing corrupt varints from triggering huge heap allocations on mobile Jetsam budgets.
+const MAX_GEODATA_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Stream-scan a `GeoSiteList` or `GeoIPList` `.dat` file and return the raw protobuf bytes
 /// of the single matching `GeoSite` / `GeoIP` entry without loading the rest of the file into RAM.
 fn seek_dat_entry_bytes(path: &Path, code: &str) -> Result<Vec<u8>> {
@@ -220,6 +224,10 @@ fn seek_dat_entry_bytes(path: &Path, code: &str) -> Result<Vec<u8>> {
         .unwrap_or("geodata.dat");
     let file =
         File::open(path).map_err(|e| ScError::Config(format!("failed to open {filename}: {e}")))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| ScError::Config(format!("failed to stat {filename}: {e}")))?
+        .len();
     let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     while let Some((tag, _)) = read_raw_varint(&mut reader)
@@ -236,6 +244,9 @@ fn seek_dat_entry_bytes(path: &Path, code: &str) -> Result<Vec<u8>> {
         let (entry_len_u64, _) = read_raw_varint(&mut reader)
             .map_err(|e| ScError::Config(format!("corrupt {filename}: {e}")))?
             .ok_or_else(|| ScError::Config(format!("unexpected EOF in {filename}")))?;
+        if entry_len_u64 > file_len || entry_len_u64 > MAX_GEODATA_ENTRY_BYTES {
+            return Err(ScError::Config(format!("oversized entry in {filename}")));
+        }
         let entry_len = usize::try_from(entry_len_u64)
             .map_err(|_| ScError::Config(format!("oversized entry in {filename}")))?;
         if entry_len == 0 {
@@ -254,8 +265,13 @@ fn seek_dat_entry_bytes(path: &Path, code: &str) -> Result<Vec<u8>> {
                 .ok_or_else(|| ScError::Config(format!("unexpected EOF in {filename}")))?;
             let code_len = usize::try_from(code_len_u64)
                 .map_err(|_| ScError::Config(format!("oversized code in {filename}")))?;
+            if code_len > 1024 {
+                return Err(ScError::Config(format!(
+                    "malformed entry header in {filename}"
+                )));
+            }
             let header_consumed = 1 + code_len_varint_bytes + code_len;
-            if header_consumed > entry_len || code_len > 1024 {
+            if header_consumed > entry_len {
                 return Err(ScError::Config(format!(
                     "malformed entry header in {filename}"
                 )));
@@ -310,8 +326,9 @@ fn extract_code_field(entry_bytes: &[u8]) -> Option<&str> {
         let wire_type = tag & 0x07;
         if field_num == 1 && wire_type == 2 {
             let (len, _) = read_raw_varint(&mut cur).ok()??;
+            let len_usize = usize::try_from(len).ok()?;
             let pos = cur.position() as usize;
-            let end = pos.checked_add(len as usize)?;
+            let end = pos.checked_add(len_usize)?;
             if end <= entry_bytes.len() {
                 return std::str::from_utf8(&entry_bytes[pos..end]).ok();
             }
@@ -344,6 +361,10 @@ pub fn list_dat_codes(path: &Path) -> Result<Vec<String>> {
         .unwrap_or("geodata.dat");
     let file =
         File::open(path).map_err(|e| ScError::Config(format!("failed to open {filename}: {e}")))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| ScError::Config(format!("failed to stat {filename}: {e}")))?
+        .len();
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut codes = Vec::new();
 
@@ -360,6 +381,9 @@ pub fn list_dat_codes(path: &Path) -> Result<Vec<String>> {
         let (entry_len_u64, _) = read_raw_varint(&mut reader)
             .map_err(|e| ScError::Config(format!("corrupt {filename}: {e}")))?
             .ok_or_else(|| ScError::Config(format!("unexpected EOF in {filename}")))?;
+        if entry_len_u64 > file_len || entry_len_u64 > MAX_GEODATA_ENTRY_BYTES {
+            return Err(ScError::Config(format!("oversized entry in {filename}")));
+        }
         let entry_len = usize::try_from(entry_len_u64)
             .map_err(|_| ScError::Config(format!("oversized entry in {filename}")))?;
         if entry_len == 0 {
@@ -373,9 +397,13 @@ pub fn list_dat_codes(path: &Path) -> Result<Vec<String>> {
             let (code_len_u64, vbytes) = read_raw_varint(&mut reader)
                 .map_err(|e| ScError::Config(format!("corrupt {filename}: {e}")))?
                 .ok_or_else(|| ScError::Config(format!("unexpected EOF in {filename}")))?;
-            let code_len = code_len_u64 as usize;
+            let code_len = usize::try_from(code_len_u64)
+                .map_err(|_| ScError::Config(format!("oversized code in {filename}")))?;
+            if code_len > 1024 {
+                return Err(ScError::Config(format!("malformed header in {filename}")));
+            }
             let consumed = 1 + vbytes + code_len;
-            if consumed > entry_len || code_len > 1024 {
+            if consumed > entry_len {
                 return Err(ScError::Config(format!("malformed header in {filename}")));
             }
             let mut code_buf = vec![0u8; code_len];
@@ -479,6 +507,10 @@ pub fn count_geo_data_file(dat_dir: &Path, name: &str, geo_type: &str) -> Result
 
     let file = File::open(&dat_path)
         .map_err(|e| ScError::Config(format!("failed to open {dat_filename}: {e}")))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| ScError::Config(format!("failed to stat {dat_filename}: {e}")))?
+        .len();
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut base_categories: HashSet<String> = HashSet::new();
@@ -497,6 +529,9 @@ pub fn count_geo_data_file(dat_dir: &Path, name: &str, geo_type: &str) -> Result
         let (entry_len_u64, _) = read_raw_varint(&mut reader)
             .map_err(|e| ScError::Config(format!("corrupt {dat_filename}: {e}")))?
             .ok_or_else(|| ScError::Config(format!("unexpected EOF in {dat_filename}")))?;
+        if entry_len_u64 > file_len || entry_len_u64 > MAX_GEODATA_ENTRY_BYTES {
+            return Err(ScError::Config(format!("oversized entry in {dat_filename}")));
+        }
         let entry_len = usize::try_from(entry_len_u64)
             .map_err(|_| ScError::Config(format!("oversized entry in {dat_filename}")))?;
         let mut entry_buf = vec![0u8; entry_len];

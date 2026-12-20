@@ -1263,6 +1263,49 @@ pub fn canonicalize_xray_json_keys(val: &mut Value) {
     }
 }
 
+/// Maximum structural JSON bracket/brace nesting depth permitted across FFI requests and configs.
+pub const MAX_JSON_NESTING_DEPTH: usize = 128;
+
+/// Verify that a JSON string's structural `{` / `[` nesting depth outside string literals
+/// does not exceed `max_depth`, preventing recursive `serde_json::Value` clone/drop stack
+/// overflows on 128 KiB mobile threads before any heap tree is allocated.
+pub fn check_json_nesting_depth(raw: &str, max_depth: usize) -> std::result::Result<(), String> {
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if depth > max_depth {
+                        return Err(format!(
+                            "json nesting depth exceeds the maximum limit of {max_depth}"
+                        ));
+                    }
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Parse an Xray JSON configuration string with comment stripping, mobile-stack-safe
 /// deserialization, and iterative case-insensitive key canonicalization.
 pub fn parse_engine_config(raw_json: &str) -> std::result::Result<EngineConfig, String> {
@@ -1271,6 +1314,7 @@ pub fn parse_engine_config(raw_json: &str) -> std::result::Result<EngineConfig, 
     if trimmed.is_empty() {
         return Err("Xray JSON is empty".into());
     }
+    check_json_nesting_depth(trimmed, MAX_JSON_NESTING_DEPTH)?;
     let mut de = serde_json::Deserializer::from_str(trimmed);
     let mut val = Value::deserialize(serde_stacker::Deserializer::new(&mut de))
         .map_err(|e| format!("invalid config json: {e}"))?;

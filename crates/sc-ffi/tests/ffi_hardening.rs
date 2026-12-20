@@ -125,6 +125,20 @@ fn test_mobile_128kib_stack_safety_deep_json_5000_levels() {
             let resp_obj = invoke_raw_cstr(c_obj.as_ptr());
             assert_eq!(resp_obj["success"], false);
 
+            // 2b. Valid-looking config with 5,000-deep `stats` Value subtree + duplicate-key envelope
+            let deep_cfg = format!(
+                r#"{{"stats":{deep_arr},"outbounds":[{{"protocol":"freedom"}}]}}"#
+            );
+            let test_deep_cfg = invoke("testXray", Some(json!({ "xrayJson": deep_cfg })));
+            assert_eq!(test_deep_cfg["success"], false);
+
+            let dup_key_req = format!(
+                r#"{{"apiVersion":3,"method":"xrayVersion","a":{deep_arr},"a":1}}"#
+            );
+            let c_dup = CString::new(dup_key_req).unwrap();
+            let resp_dup = invoke_raw_cstr(c_dup.as_ptr());
+            assert_eq!(resp_dup["success"], false);
+
             // 3. Direct 5,000-deep Value tree canonicalization + iterative drop on 128 KiB stack
             let mut val = build_deep_value_tree(5_000);
             canonicalize_xray_json_keys(&mut val);
@@ -859,5 +873,76 @@ fn test_count_geo_data_api_v3_geoip_and_geosite_with_attributes() {
         })
     );
 
+    // Corrupt 6-byte .dat claiming a 4 GiB entry varint must fail closed without OOM allocation.
+    let corrupt_path = tmp_dir.join("corrupt.dat");
+    std::fs::write(&corrupt_path, [0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap();
+    let corrupt_res = invoke(
+        "countGeoData",
+        Some(json!({
+            "datDir": tmp_dir.to_string_lossy(),
+            "name": "corrupt",
+            "geoType": "ip"
+        })),
+    );
+    assert_eq!(corrupt_res["success"], false);
+    assert!(sc_router::geodata::list_dat_codes(&corrupt_path).is_err());
+    assert!(sc_router::geodata::load_geoip_entry(&corrupt_path, "US").is_err());
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_invalid_bootstrap_dns_fails_closed_and_host_callback_guards_packet_ffi() {
+    use sc_types::DnsResolver;
+    let _guard = HARDENING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    sc_types::reset_bootstrap_dns();
+
+    // Non-empty unparseable bootstrap DNS must fail closed instead of leaking to OS DNS.
+    sc_types::set_bootstrap_dns(Some("not-an-ip-endpoint"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current_thread runtime");
+    let err = rt
+        .block_on(sc_types::SystemDnsResolver.resolve("example.org"))
+        .expect_err("expected fail-closed DNS error when invalid bootstrap DNS is set");
+    assert!(
+        err.to_string().contains("invalid custom bootstrap DNS"),
+        "unexpected error: {err}"
+    );
+    sc_types::reset_bootstrap_dns();
+
+    // Inside a host callback, `sc_engine_start_with_packets` and `pingStreamStart` must fail cleanly,
+    // and `sc_engine_stop` must return immediately without deadlocking.
+    let _cb_guard = sc_types::enter_host_callback();
+    let stream_res = invoke("pingStreamStart", Some(json!({ "items": [] })));
+    assert_eq!(stream_res["success"], false);
+    assert!(
+        stream_res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("host callback")
+    );
+
+    let cfg = br#"{"inbounds":[{"tag":"tun0","protocol":"tun"}],"outbounds":[{"protocol":"freedom"}]}"#;
+    let mut ep_out: *mut sharcore::ScPacketEndpoint = std::ptr::null_mut();
+    let mut err_out: *mut c_char = std::ptr::null_mut();
+    let started = unsafe {
+        sharcore::sc_engine_start_with_packets(
+            cfg.as_ptr().cast::<c_char>(),
+            cfg.len(),
+            std::ptr::null(),
+            64,
+            262_144,
+            &raw mut ep_out,
+            &raw mut err_out,
+        )
+    };
+    assert!(!started);
+    assert!(ep_out.is_null());
+    assert!(!err_out.is_null());
+    unsafe {
+        sharcore::sc_engine_free_str(err_out);
+    }
+    sharcore::sc_engine_stop();
 }

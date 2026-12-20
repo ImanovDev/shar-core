@@ -560,6 +560,7 @@ struct LegacySsStream {
     pending_client_salt: Option<Vec<u8>>,
     pending_target_addr: Option<Vec<u8>>,
     handshake_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    header_read_waker: Option<std::task::Waker>,
     up_cipher: AeadBox,
     up_nonce: Vec<u8>,
     write_buf: BytesMut,
@@ -594,6 +595,7 @@ impl LegacySsStream {
             pending_client_salt: Some(client_salt),
             pending_target_addr: Some(addr_bytes),
             handshake_timer: None,
+            header_read_waker: None,
             up_cipher,
             up_nonce: vec![0u8; kind.nonce_len()],
             write_buf: BytesMut::new(),
@@ -610,6 +612,9 @@ impl LegacySsStream {
     fn emit_initial_chunk(&mut self, first_payload: &[u8]) -> io::Result<()> {
         if let Some(addr_bytes) = self.pending_target_addr.take() {
             self.handshake_timer = None;
+            if let Some(w) = self.header_read_waker.take() {
+                w.wake();
+            }
             if let Some(salt) = self.pending_client_salt.take() {
                 self.write_buf.extend_from_slice(&salt);
             }
@@ -726,6 +731,7 @@ impl AsyncRead for LegacySsStream {
                 if timer.as_mut().poll(cx).is_ready() {
                     self.emit_initial_chunk(&[])?;
                 } else {
+                    self.header_read_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
             }
@@ -849,6 +855,7 @@ struct Ss2022Stream {
     // Uplink
     pending_target_addr: Option<Vec<u8>>,
     handshake_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    header_read_waker: Option<std::task::Waker>,
     up_cipher: AeadBox,
     up_nonce: [u8; 12],
     write_buf: BytesMut,
@@ -887,6 +894,7 @@ impl Ss2022Stream {
             client_salt,
             pending_target_addr: Some(addr_bytes),
             handshake_timer: None,
+            header_read_waker: None,
             up_cipher,
             up_nonce: [0u8; 12],
             write_buf: BytesMut::new(),
@@ -903,6 +911,9 @@ impl Ss2022Stream {
             return Ok(());
         };
         self.handshake_timer = None;
+        if let Some(w) = self.header_read_waker.take() {
+            w.wake();
+        }
 
         let key_len = self.kind.key_salt_len();
         let pad_len = if initial_payload.len() < SS2022_MAX_PADDING {
@@ -1135,6 +1146,7 @@ impl AsyncRead for Ss2022Stream {
                 if timer.as_mut().poll(cx).is_ready() {
                     self.emit_handshake(&[])?;
                 } else {
+                    self.header_read_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
             }

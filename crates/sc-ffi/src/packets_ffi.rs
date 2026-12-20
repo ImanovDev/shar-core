@@ -132,6 +132,13 @@ pub unsafe extern "C" fn sc_engine_start_with_packets(
             );
             return false;
         }
+        if sc_types::is_in_host_callback() {
+            write_out_error(
+                out_error,
+                "cannot call sc_engine_start_with_packets from inside a host callback",
+            );
+            return false;
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             write_out_error(
                 out_error,
@@ -232,7 +239,15 @@ pub unsafe extern "C" fn sc_engine_start_with_packets(
 #[unsafe(no_mangle)]
 pub extern "C" fn sc_engine_stop() {
     let _ = catch_unwind(|| {
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if sc_types::is_in_host_callback() {
+            return;
+        }
+        if let Ok(cur) = tokio::runtime::Handle::try_current() {
+            if let Ok(g) = super::globals()
+                && cur.id() == g.runtime.handle().id()
+            {
+                return;
+            }
             let _ = std::thread::spawn(stop_singleton_managed_instance).join();
         } else {
             stop_singleton_managed_instance();
@@ -288,7 +303,7 @@ pub unsafe extern "C" fn sc_packet_recv(
             }
         }
         if endpoint.is_null()
-            || buffer.is_null()
+            || (buffer.is_null() && capacity > 0)
             || out_len.is_null()
             || capacity > isize::MAX as usize
         {

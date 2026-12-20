@@ -67,7 +67,8 @@ fn globals() -> std::result::Result<&'static EngineGlobals, &'static str> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(worker_threads)
             .thread_stack_size(stack_size)
-            .max_blocking_threads(8)
+            .max_blocking_threads(24)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
             .thread_name("sc-net-worker")
             .enable_all()
             .build()
@@ -287,6 +288,8 @@ fn encode_envelope(mut env: ResponseEnvelope) -> String {
 }
 
 fn parse_invoke_envelope(req_str: &str) -> std::result::Result<InvokeEnvelope, String> {
+    sc_types::config::check_json_nesting_depth(req_str, sc_types::config::MAX_JSON_NESTING_DEPTH)
+        .map_err(|e| format!("invalid invoke json: {e}"))?;
     let mut de = serde_json::Deserializer::from_str(req_str);
     let mut root = IterativeValue(
         Value::deserialize(serde_stacker::Deserializer::new(&mut de))
@@ -507,6 +510,9 @@ pub fn dispatch_json(req_str: &str) -> String {
                 | "shedConns"
                 | "pingBatch"
                 | "pingBatchStart"
+                | "pingStreamStart"
+                | "pingStreamCancel"
+                | "healthWait"
         )
     {
         return err_response("cannot invoke engine control method from inside a host callback");
@@ -874,7 +880,11 @@ pub fn dispatch_json(req_str: &str) -> String {
             let worker_count = 2_i64;
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             let worker_count = 4_i64;
-            let stack_bytes = (worker_count as u64) * 512 * 1024;
+            #[cfg(debug_assertions)]
+            let per_worker_stack = 2_u64 * 1024 * 1024;
+            #[cfg(not(debug_assertions))]
+            let per_worker_stack = 1024_u64 * 1024;
+            let stack_bytes = (worker_count as u64) * per_worker_stack;
 
             ok_response(json!({
                 "heapAlloc": footprint,

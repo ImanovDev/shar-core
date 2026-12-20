@@ -304,8 +304,25 @@ fn inspect_ipv6_upper_layer_for_icmp(orig_pkt: &[u8]) -> Option<(u8, usize)> {
                 next_hdr = orig_pkt[offset];
                 offset += 8;
             }
+            51 => {
+                // RFC 4302 § 2.2 Authentication Header (AH): length in 32-bit words minus 2.
+                if offset + 2 > orig_pkt.len() {
+                    return None;
+                }
+                let ext_len = (orig_pkt[offset + 1] as usize + 2) * 4;
+                next_hdr = orig_pkt[offset];
+                offset = offset.checked_add(ext_len)?;
+                if offset > orig_pkt.len() {
+                    return None;
+                }
+            }
             _ => break,
         }
+    }
+    // Fail closed if unresolved extension headers (or ESP=50) remain after 8 hops so non-initial
+    // fragments or nested ICMPv6 errors can never bypass RFC 4443 § 2.4 suppression.
+    if matches!(next_hdr, 0 | 43 | 44 | 50 | 51 | 60) {
+        return None;
     }
     Some((next_hdr, offset))
 }
