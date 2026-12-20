@@ -773,6 +773,8 @@ fn test_count_geo_data_api_v3_geoip_and_geosite_with_attributes() {
     assert_eq!(
         geoip_json,
         json!({
+            "categoryCount": 2,
+            "ruleCount": 3,
             "codes": [
                 { "code": "PRIVATE", "ruleCount": 1 },
                 { "code": "US", "ruleCount": 2 }
@@ -846,6 +848,8 @@ fn test_count_geo_data_api_v3_geoip_and_geosite_with_attributes() {
     assert_eq!(
         geosite_json,
         json!({
+            "categoryCount": 2,
+            "ruleCount": 4,
             "codes": [
                 { "code": "ALPHA", "ruleCount": 1 },
                 { "code": "SOCIAL", "ruleCount": 3 },

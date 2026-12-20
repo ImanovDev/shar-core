@@ -617,8 +617,8 @@ async fn run_utun_event_loop(
     let mut iface = Interface::new(iface_cfg, &mut device, smol_now(epoch));
     iface.set_any_ip(true);
     iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), 0));
-        let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::UNSPECIFIED), 0));
+        addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), 0));
+        addrs.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::UNSPECIFIED), 0));
     });
     let _ = iface
         .routes_mut()

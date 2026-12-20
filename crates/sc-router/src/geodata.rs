@@ -409,7 +409,10 @@ struct GeoDataCodeCount {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct GeoDataCountsFile {
+    category_count: usize,
+    rule_count: usize,
     codes: Vec<GeoDataCodeCount>,
 }
 
@@ -478,6 +481,8 @@ pub fn count_geo_data_file(dat_dir: &Path, name: &str, geo_type: &str) -> Result
         .map_err(|e| ScError::Config(format!("failed to open {dat_filename}: {e}")))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut base_categories: HashSet<String> = HashSet::new();
+    let mut total_base_rules: usize = 0;
 
     while let Some((tag, _)) = read_raw_varint(&mut reader)
         .map_err(|e| ScError::Config(format!("failed reading {dat_filename}: {e}")))?
@@ -503,10 +508,14 @@ pub fn count_geo_data_file(dat_dir: &Path, name: &str, geo_type: &str) -> Result
             let entry = GeoIp::decode(entry_buf.as_slice())
                 .map_err(|e| ScError::Config(format!("failed to decode geoip entry: {e}")))?;
             let code = entry.code.to_uppercase();
+            base_categories.insert(code.clone());
+            total_base_rules += entry.cidr.len();
             *counts.entry(code).or_insert(0) += entry.cidr.len();
         } else {
             let entry = GeoSite::decode(entry_buf.as_slice())
                 .map_err(|e| ScError::Config(format!("failed to decode geosite entry: {e}")))?;
+            base_categories.insert(entry.code.clone());
+            total_base_rules += entry.domain.len();
             *counts.entry(entry.code.clone()).or_insert(0) += entry.domain.len();
             for dom in &entry.domain {
                 if dom.attribute.is_empty() {
@@ -524,6 +533,8 @@ pub fn count_geo_data_file(dat_dir: &Path, name: &str, geo_type: &str) -> Result
     }
 
     let payload = GeoDataCountsFile {
+        category_count: base_categories.len(),
+        rule_count: total_base_rules,
         codes: counts
             .into_iter()
             .map(|(code, rule_count)| GeoDataCodeCount { code, rule_count })

@@ -312,13 +312,13 @@ fn inspect_ipv6_upper_layer_for_icmp(orig_pkt: &[u8]) -> Option<(u8, usize)> {
 
 #[inline]
 fn add_be_words(mut acc: u32, bytes: &[u8]) -> u32 {
-    let mut chunks = bytes.chunks_exact(2);
-    for c in &mut chunks {
-        acc += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    for &pair in pairs {
+        acc += u32::from(u16::from_be_bytes(pair));
         acc = (acc & 0xffff) + (acc >> 16);
     }
-    if let &[rem] = chunks.remainder() {
-        acc += u32::from(u16::from_be_bytes([rem, 0]));
+    if let &[last] = rem {
+        acc += u32::from(u16::from_be_bytes([last, 0]));
         acc = (acc & 0xffff) + (acc >> 16);
     }
     acc

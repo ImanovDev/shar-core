@@ -341,6 +341,12 @@ impl XrayProcess {
     async fn start(config_json: &Value, tcp_ready_port: Option<u16>) -> Option<Self> {
         let xray_bin = xray_oracle_bin();
         if !xray_bin.exists() {
+            assert!(
+                !std::env::var_os("SHARCORE_REQUIRE_ORACLE")
+                    .is_some_and(|v| v != "0" && !v.is_empty()),
+                "SHARCORE_REQUIRE_ORACLE is set, but XRAY_ORACLE_BIN does not exist at {}",
+                xray_bin.display()
+            );
             eprintln!(
                 "skipping live xray oracle test: {} not present",
                 xray_bin.display()

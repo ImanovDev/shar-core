@@ -228,6 +228,7 @@ pub struct VlessPlainStream {
     send_buf: BytesMut,
     pending_payload_ack: usize,
     header_flush_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    header_read_waker: Option<std::task::Waker>,
     resp_state: PlainRespState,
     read_buf: BytesMut,
 }
@@ -240,6 +241,7 @@ impl VlessPlainStream {
             send_buf: BytesMut::new(),
             pending_payload_ack: 0,
             header_flush_timer: None,
+            header_read_waker: None,
             resp_state: PlainRespState::Version,
             read_buf: BytesMut::new(),
         }
@@ -249,6 +251,9 @@ impl VlessPlainStream {
         if !self.write_hdr_buf.is_empty() {
             self.send_buf = std::mem::take(&mut self.write_hdr_buf);
             self.header_flush_timer = None;
+            if let Some(w) = self.header_read_waker.take() {
+                w.wake();
+            }
         }
     }
 
@@ -346,6 +351,7 @@ impl AsyncRead for VlessPlainStream {
                 if timer.as_mut().poll(cx).is_ready() {
                     self.commit_hdr_only_if_uncommitted();
                 } else {
+                    self.header_read_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
             }
@@ -405,6 +411,9 @@ impl AsyncWrite for VlessPlainStream {
             combined.extend_from_slice(&buf[..coalesce_n]);
             self.write_hdr_buf = BytesMut::new();
             self.header_flush_timer = None;
+            if let Some(w) = self.header_read_waker.take() {
+                w.wake();
+            }
             self.send_buf = combined;
             self.pending_payload_ack = coalesce_n;
         }

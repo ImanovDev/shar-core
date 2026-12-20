@@ -781,6 +781,12 @@ fn test_hysteria2_udp_message_defragger_and_bandwidth_parser() {
 async fn test_live_xray_vless_xudp_trojan_and_shadowsocks() {
     let xray_bin = xray_oracle_bin();
     if !xray_bin.exists() {
+        assert!(
+            !std::env::var_os("SHARCORE_REQUIRE_ORACLE")
+                .is_some_and(|v| v != "0" && !v.is_empty()),
+            "SHARCORE_REQUIRE_ORACLE is set, but XRAY_ORACLE_BIN does not exist at {}",
+            xray_bin.display()
+        );
         eprintln!(
             "skipping live xray oracle test: {} not present",
             xray_bin.display()
@@ -1199,6 +1205,12 @@ fn generate_self_signed_cert(dir: &Path) -> (PathBuf, PathBuf, String) {
 #[tokio::test]
 async fn test_live_xray_udp_sockets_and_hysteria2_if_permitted() {
     if !xray_oracle_bin().exists() {
+        assert!(
+            !std::env::var_os("SHARCORE_REQUIRE_ORACLE")
+                .is_some_and(|v| v != "0" && !v.is_empty()),
+            "SHARCORE_REQUIRE_ORACLE is set, but XRAY_ORACLE_BIN does not exist at {}",
+            xray_oracle_bin().display()
+        );
         eprintln!(
             "skipping live xray UDP oracle test: {} not present",
             xray_oracle_bin().display()

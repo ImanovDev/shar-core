@@ -32,6 +32,7 @@ const MAX_UDP_SESSIONS_PER_ASSOC: usize = 64;
 pub const MAX_SOCKS_TCP_CONNS: usize = 96;
 const SOCKS_RELAY_BUF_BYTES: usize = 8 * 1024;
 const SOCKS_IDLE_BUF_RELEASE: Duration = Duration::from_secs(2);
+const SOCKS_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_RECV_BUF_BYTES: usize = 8 * 1024;
 const UDP_UPLINK_CHAN_BOUND: usize = 32;
 const UDP_REJECTED_TTL_MS: u64 = 4_000;
@@ -1267,7 +1268,12 @@ async fn relay_bidirectional_low_mem(client: TcpStream, out_stream: BoxStream) -
             tokio::select! {
                 biased;
                 () = &mut cancelled => Ok(()),
-                r2 = &mut s_to_c => r2,
+                r2 = tokio::time::timeout(SOCKS_HALF_CLOSE_TIMEOUT, &mut s_to_c) => {
+                    match r2 {
+                        Ok(inner) => inner,
+                        Err(_) => Ok(()),
+                    }
+                }
             }
         }
         res = &mut s_to_c => {
@@ -1275,7 +1281,12 @@ async fn relay_bidirectional_low_mem(client: TcpStream, out_stream: BoxStream) -
             tokio::select! {
                 biased;
                 () = &mut cancelled => Ok(()),
-                r2 = &mut c_to_s => r2,
+                r2 = tokio::time::timeout(SOCKS_HALF_CLOSE_TIMEOUT, &mut c_to_s) => {
+                    match r2 {
+                        Ok(inner) => inner,
+                        Err(_) => Ok(()),
+                    }
+                }
             }
         }
     }
