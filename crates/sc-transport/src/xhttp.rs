@@ -1525,10 +1525,7 @@ async fn open_h2_client(
         .await?;
 
         let mut h2_builder = h2::client::Builder::new();
-        h2_builder
-            .initial_window_size(512 * 1024)
-            .initial_connection_window_size(2 * 1024 * 1024)
-            .max_frame_size(65536);
+        crate::configure_low_ram_h2_client(&mut h2_builder);
 
         let (send_req, h2_conn) = h2_builder
             .handshake(transport)
@@ -2527,5 +2524,141 @@ mod tests {
 
         up_srv.abort();
         dl_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_xhttp_h2_xmux_stalled_stream_does_not_stall_sibling_streams() {
+        use sc_types::SystemDnsResolver;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted_tcp_conns = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted_tcp_conns);
+
+        let srv_task = tokio::spawn(async move {
+            // Accept exactly ONE TCP/H2 connection: `maxConnections: 1` must multiplex all streams here!
+            let (tcp, _) = listener.accept().await.unwrap();
+            accepted_srv.fetch_add(1, Ordering::AcqRel);
+            let mut h2_srv = h2::server::Builder::new()
+                .initial_window_size(512 * 1024)
+                .initial_connection_window_size(2 * 1024 * 1024)
+                .handshake::<_, Bytes>(tcp)
+                .await
+                .unwrap();
+
+            while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                tokio::spawn(async move {
+                    let mut req_body = req.into_body();
+                    // Read initial 4-byte marker from client (`b"STAL"` or `b"LIVE"`).
+                    let mut marker = Vec::with_capacity(4);
+                    while marker.len() < 4 {
+                        let Some(Ok(chunk)) = req_body.data().await else {
+                            return;
+                        };
+                        let clen = chunk.len();
+                        marker.extend_from_slice(&chunk);
+                        let _ = req_body.flow_control().release_capacity(clen);
+                    }
+
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send_body = respond.send_response(resp, false).unwrap();
+
+                    // Stream 2 MiB response body (`> 2x H2_LOW_RAM_CONN_WINDOW`).
+                    let total = 2 * 1024 * 1024;
+                    let mut sent = 0usize;
+                    let tag_byte = marker[0];
+                    while sent < total {
+                        let want = (total - sent).min(32 * 1024);
+                        send_body.reserve_capacity(want);
+                        let Some(Ok(cap)) =
+                            std::future::poll_fn(|cx| send_body.poll_capacity(cx)).await
+                        else {
+                            break;
+                        };
+                        if cap == 0 {
+                            continue;
+                        }
+                        let take = cap.min(want);
+                        let payload: Vec<u8> = (sent..sent + take)
+                            .map(|i| (i as u8).wrapping_add(tag_byte))
+                            .collect();
+                        sent += take;
+                        if send_body
+                            .send_data(Bytes::from(payload), sent >= total)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let resolver: Arc<dyn DnsResolver> = Arc::new(SystemDnsResolver);
+        let server = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        let ss: StreamSettings = serde_json::from_value(json!({
+            "network": "xhttp",
+            "security": "none",
+            "xhttpSettings": {
+                "mode": "stream-one",
+                "path": "/mux",
+                "xmux": {
+                    "maxConnections": 1
+                }
+            }
+        }))
+        .unwrap();
+        let pool = XmuxPool::from_stream_settings(Some(&ss)).unwrap();
+
+        // Open 3 multiplexed XHTTP streams on the single H2 connection, read only 64 bytes each,
+        // and STOP reading their 2 MiB response bodies!
+        let mut stalled_streams = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let mut s =
+                connect_xhttp_with_opts(&server, Some(&ss), &resolver, None, Some(&pool), 0)
+                    .await
+                    .unwrap();
+            s.write_all(b"STAL").await.unwrap();
+            s.flush().await.unwrap();
+            let mut head = [0u8; 64];
+            s.read_exact(&mut head).await.unwrap();
+            stalled_streams.push(s);
+        }
+
+        // Give the server time to fill the stalled streams' H2 windows + channel buffers.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(pool.len(), 1);
+        assert_eq!(accepted_tcp_conns.load(Ordering::Acquire), 1);
+
+        // Open a live sibling stream on the SAME H2 connection and verify all 2 MiB transfer cleanly!
+        let mut live =
+            connect_xhttp_with_opts(&server, Some(&ss), &resolver, None, Some(&pool), 0)
+                .await
+                .unwrap();
+        live.write_all(b"LIVE").await.unwrap();
+        live.flush().await.unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut out = Vec::with_capacity(2 * 1024 * 1024);
+            live.read_to_end(&mut out).await.unwrap();
+            out
+        })
+        .await
+        .expect("live sibling XHTTP H2 stream must complete 2 MiB transfer without stalling");
+
+        assert_eq!(received.len(), 2 * 1024 * 1024);
+        for (i, &b) in received.iter().enumerate() {
+            let expected = (i as u8).wrapping_add(b'L');
+            if b != expected {
+                panic!("XHTTP sibling stream byte mismatch at {i}: got {b}, expected {expected}");
+            }
+        }
+        assert_eq!(accepted_tcp_conns.load(Ordering::Acquire), 1);
+
+        drop(stalled_streams);
+        srv_task.abort();
     }
 }

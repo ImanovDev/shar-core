@@ -1111,6 +1111,8 @@ impl Hy2OutboundInner {
             ));
         }
 
+        // `bind_masked_quinn_socket_for_remote` (and `UdpHopSocket` rebind) calls
+        // `sc_transport::disable_dualstack_ipv4_pktinfo` prior to `quinn` wrapping.
         let udp_sock = sc_transport::bind_masked_quinn_socket_for_remote(
             remote_addr,
             self.stream_settings.as_ref(),

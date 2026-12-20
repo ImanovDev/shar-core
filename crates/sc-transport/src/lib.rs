@@ -118,8 +118,99 @@ pub async fn resolve_quinn_candidates(
         .collect())
 }
 
+/// Clear `IPPROTO_IP` / `IP_PKTINFO` on dual-stack IPv6 UDP sockets on Linux and Android
+/// before handing the socket to `quinn` (`quinn-udp`).
+///
+/// On Linux/Android dual-stack (`AF_INET6` with `IPV6_V6ONLY = 0`) sockets, if `IP_PKTINFO`
+/// is enabled alongside `IPV6_RECVPKTINFO` + `IPV6_RECVTCLASS` + `IP_RECVTOS`, an incoming
+/// IPv4-mapped packet causes the kernel to emit both `in_pktinfo` and `in6_pktinfo` control
+/// messages simultaneously, overflowing `quinn-udp`'s fixed `cmsg` buffer (`MSG_CTRUNC` /
+/// `ENETUNREACH` on reply). `IPV6_RECVPKTINFO` alone already delivers `::ffff:a.b.c.d` for
+/// IPv4-mapped traffic on dual-stack sockets.
+pub fn disable_dualstack_ipv4_pktinfo(sock: &std::net::UdpSocket) -> io::Result<()> {
+    let is_ipv6 = sock.local_addr()?.is_ipv6();
+    if !is_ipv6 {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        clear_ipv4_pktinfo_fd(sock.as_raw_fd())?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clear_ipv4_pktinfo_fd(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let off: libc::c_int = 0;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_PKTINFO,
+            (&raw const off).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        // Pure `IPV6_V6ONLY = 1` sockets on Linux return `ENOPROTOOPT` for `SOL_IP` options
+        // and cannot emit IPv4 `IP_PKTINFO` control messages anyway.
+        if err.raw_os_error() != Some(libc::ENOPROTOOPT) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Harden a `std::net::UdpSocket` with [`disable_dualstack_ipv4_pktinfo`] and wrap it into
+/// a `quinn::AsyncUdpSocket` on the active Tokio runtime.
+pub fn wrap_quinn_std_udp_socket(
+    std_sock: std::net::UdpSocket,
+) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let v6_fd = {
+        use std::os::fd::AsRawFd;
+        std_sock.local_addr()?.is_ipv6().then(|| std_sock.as_raw_fd())
+    };
+    disable_dualstack_ipv4_pktinfo(&std_sock)?;
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| io::Error::other("no tokio runtime available for quinn"))?;
+    let wrapped = runtime.wrap_udp_socket(std_sock)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(fd) = v6_fd {
+        // Re-assert `IP_PKTINFO = 0` while `wrapped` keeps `fd` alive, in case runtime
+        // socket initialization toggled `SOL_IP` options.
+        clear_ipv4_pktinfo_fd(fd)?;
+    }
+    Ok(wrapped)
+}
+
+pub const H2_LOW_RAM_STREAM_WINDOW: u32 = 256 * 1024;
+pub const H2_LOW_RAM_CONN_WINDOW: u32 = 1024 * 1024;
+pub const H2_LOW_RAM_CONN_CREDIT_ON_RECV_LIMIT: u32 = 1024 * 1024;
+pub const H2_TLS_RECORD_FRAME_SIZE: u32 = 16_384;
+pub const H2_LOW_RAM_MAX_SEND_BUF: usize = 64 * 1024;
+pub const H2_RECV_ARENA_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Configure low-RAM, 16 KiB TLS-record-aligned, anti-head-of-line-stall defaults on an
+/// `h2::client::Builder` for mobile PacketTunnel memory budgets.
+pub fn configure_low_ram_h2_client(
+    builder: &mut h2::client::Builder,
+) -> &mut h2::client::Builder {
+    builder
+        .initial_window_size(H2_LOW_RAM_STREAM_WINDOW)
+        .initial_connection_window_size(H2_LOW_RAM_CONN_WINDOW)
+        .connection_window_on_receive_up_to(H2_LOW_RAM_CONN_CREDIT_ON_RECV_LIMIT)
+        .max_frame_size(H2_TLS_RECORD_FRAME_SIZE)
+        .max_send_buffer_size(H2_LOW_RAM_MAX_SEND_BUF)
+        .receive_buffer_idle_timeout(Some(H2_RECV_ARENA_IDLE_TIMEOUT))
+        .enable_push(false)
+}
+
 /// Bind an abstract `quinn::AsyncUdpSocket` for a specific resolved `remote` `SocketAddr`,
-/// applying `sockopt.interface` and `finalmask.udp` (`udphop` outer + `salamander` inner).
+/// applying `sockopt.interface`, `disable_dualstack_ipv4_pktinfo`, and `finalmask.udp`
+/// (`udphop` outer + `salamander` inner).
 pub fn bind_masked_quinn_socket_for_remote(
     remote: SocketAddr,
     stream_settings: Option<&StreamSettings>,
@@ -148,9 +239,7 @@ pub fn bind_masked_quinn_socket_for_remote(
         bind_udp_to_interface(&std_sock, remote.is_ipv6(), iface)?;
     }
 
-    let runtime = quinn::default_runtime()
-        .ok_or_else(|| ScError::Other("no tokio runtime for quinn".into()))?;
-    let sock = runtime.wrap_udp_socket(std_sock).map_err(ScError::Io)?;
+    let sock = wrap_quinn_std_udp_socket(std_sock).map_err(ScError::Io)?;
     finalmask::wrap_udp_finalmask_socket(sock, remote, stream_settings)
 }
 
@@ -571,4 +660,124 @@ pub(crate) fn bind_udp_to_interface(
     _iface_name: &str,
 ) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn try_bind_dualstack_ipv6_udp() -> io::Result<std::net::UdpSocket> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{FromRawFd, RawFd};
+
+            let fd: RawFd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let v6only_off: libc::c_int = 0;
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&raw const v6only_off).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            {
+                sin6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            }
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = 0;
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const sin6).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(fd);
+                }
+                return Err(err);
+            }
+            Ok(unsafe { std::net::UdpSocket::from_raw_fd(fd) })
+        }
+        #[cfg(not(unix))]
+        {
+            std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_disable_dualstack_ipv4_pktinfo_on_ipv6_dualstack_and_ipv4_sockets() {
+        if let Ok(v4_sock) =
+            std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        {
+            disable_dualstack_ipv4_pktinfo(&v4_sock)
+                .expect("disable_dualstack_ipv4_pktinfo must succeed as no-op on IPv4 socket");
+        }
+
+        if let Ok(v6_dual) = try_bind_dualstack_ipv6_udp() {
+            assert!(v6_dual.local_addr().unwrap().is_ipv6());
+
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::fd::AsRawFd;
+                let on: libc::c_int = 1;
+                let _ = unsafe {
+                    libc::setsockopt(
+                        v6_dual.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        libc::IP_PKTINFO,
+                        (&raw const on).cast::<libc::c_void>(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+            }
+
+            disable_dualstack_ipv4_pktinfo(&v6_dual)
+                .expect("disable_dualstack_ipv4_pktinfo must run cleanly on IPv6 dual-stack UDP socket");
+
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use std::os::fd::AsRawFd;
+                let mut val: libc::c_int = -1;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        v6_dual.as_raw_fd(),
+                        libc::IPPROTO_IP,
+                        libc::IP_PKTINFO,
+                        (&raw mut val).cast::<libc::c_void>(),
+                        &raw mut len,
+                    )
+                };
+                if rc == 0 {
+                    assert_eq!(val, 0, "IP_PKTINFO must be cleared on dual-stack IPv6 socket");
+                }
+            }
+
+            v6_dual.set_nonblocking(true).unwrap();
+            let quinn_sock = wrap_quinn_std_udp_socket(v6_dual)
+                .expect("wrap_quinn_std_udp_socket must succeed on dual-stack IPv6 socket");
+            assert!(quinn_sock.local_addr().unwrap().is_ipv6());
+
+            let remote_v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+            let masked = bind_masked_quinn_socket_for_remote(remote_v6, None)
+                .expect("bind_masked_quinn_socket_for_remote must succeed for IPv6 remote");
+            assert!(masked.local_addr().unwrap().is_ipv6());
+        }
+    }
 }

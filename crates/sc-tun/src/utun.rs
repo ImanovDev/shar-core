@@ -1,4 +1,4 @@
-//! Darwin/iOS `utun` userspace stack (`[0,0,0,2]` / `[0,0,0,30]` framing, `smoltcp` v0.12 AnyIP TCP
+//! Darwin/iOS `utun` userspace stack (`[0,0,0,2]` / `[0,0,0,30]` framing, `smoltcp` v0.14 AnyIP TCP
 //! with tiered 96-session buffers & 4 MiB global byte backpressure, Full-Cone UDP/QUIC with
 //! multi-datagram PQ `QuicInitialAssembler`, 4s rejected cache, and leak-free port-53 DNS handling).
 
@@ -1232,6 +1232,7 @@ fn ensure_tcp_listener(
     let rx_buf = TcpSocketBuffer::new(vec![0u8; rx_bytes]);
     let tx_buf = TcpSocketBuffer::new(vec![0u8; tx_bytes]);
     let mut sock = tcp::Socket::new(rx_buf, tx_buf);
+    // `vendor/smoltcp` v0.14 enforces a 200ms minimum RTO (`RTTE_MIN_RTO = 200`) by default.
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
     sock.set_timeout(Some(SmolDuration::from_secs(120)));

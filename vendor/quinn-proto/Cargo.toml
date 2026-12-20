@@ -1,0 +1,57 @@
+[package]
+name = "quinn-proto"
+version = "0.11.19"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/quinn-rs/quinn"
+description = "State machine for the QUIC transport protocol"
+keywords = ["quic"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = ["rustls-ring", "log", "bloom"]
+aws-lc-rs = ["dep:aws-lc-rs", "aws-lc-rs?/aws-lc-sys", "aws-lc-rs?/prebuilt-nasm"]
+aws-lc-rs-fips = ["aws-lc-rs", "aws-lc-rs?/fips"]
+bloom = ["dep:fastbloom"]
+rustls = ["rustls-ring"]
+rustls-aws-lc-rs = ["dep:rustls", "rustls?/aws-lc-rs", "aws-lc-rs"]
+rustls-aws-lc-rs-fips = ["rustls-aws-lc-rs", "aws-lc-rs-fips"]
+rustls-ring = ["dep:rustls", "rustls?/ring", "ring"]
+ring = ["dep:ring"]
+platform-verifier = ["dep:rustls-platform-verifier"]
+log = ["tracing/log"]
+rustls-log = ["rustls?/logging"]
+qlog = ["dep:qlog"]
+__rustls-post-quantum-test = []
+
+[dependencies]
+arbitrary = { version = "1.0.1", features = ["derive"], optional = true }
+aws-lc-rs = { version = "1.9", default-features = false, optional = true }
+bytes = "1"
+fastbloom = { version = "0.17", default-features = false, optional = true }
+lru-slab = "0.1.2"
+qlog = { version = "0.15.2", optional = true }
+rustc-hash = "2"
+rand = "0.10.1"
+rand_pcg = "0.10"
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23.5", default-features = false, features = ["std"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+slab = "0.4.6"
+thiserror = "2.0.3"
+tinyvec = { version = "1.1", features = ["alloc"] }
+tracing = { version = "0.1.10", default-features = false, features = ["std"] }
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+getrandom = { version = "0.4", default-features = false, features = ["wasm_js"] }
+rustls-pki-types = { version = "1.7", features = ["web"] }
+web-time = "1"
+
+[lints.rust]
+deprecated = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[package.metadata.docs.rs]
+features = ["rustls-aws-lc-rs", "rustls-ring", "platform-verifier", "log", "rustls-log"]

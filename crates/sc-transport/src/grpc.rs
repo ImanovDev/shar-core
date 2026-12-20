@@ -99,10 +99,7 @@ async fn connect_grpc_inner(
     .await?;
 
     let mut h2_builder = h2::client::Builder::new();
-    h2_builder
-        .initial_window_size(512 * 1024)
-        .initial_connection_window_size(2 * 1024 * 1024)
-        .max_frame_size(65536);
+    crate::configure_low_ram_h2_client(&mut h2_builder);
 
     let (send_req, h2_conn) = h2_builder
         .handshake(transport)
@@ -968,6 +965,183 @@ mod tests {
                 panic!("payload mismatch at byte {i}");
             }
         }
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_h2_multiplexed_stalled_streams_do_not_stall_sibling_and_align_16k_frames() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let max_client_data_frame = Arc::new(AtomicUsize::new(0));
+        let max_frame_srv = Arc::clone(&max_client_data_frame);
+        let stalled_server_sent = Arc::new(AtomicUsize::new(0));
+        let stalled_sent_srv = Arc::clone(&stalled_server_sent);
+
+        let srv_task = tokio::spawn(async move {
+            let mut h2_srv = h2::server::Builder::new()
+                .initial_window_size(512 * 1024)
+                .initial_connection_window_size(2 * 1024 * 1024)
+                .max_frame_size(65536) // Peer advertises 64 KiB, but client MUST keep 16 KiB TLS-record-aligned DATA frames!
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+
+            while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                let path = req.uri().path().to_string();
+                let max_frame_ref = Arc::clone(&max_frame_srv);
+                let stalled_sent_ref = Arc::clone(&stalled_sent_srv);
+
+                tokio::spawn(async move {
+                    let mut req_body = req.into_body();
+                    while let Some(Ok(chunk)) = req_body.data().await {
+                        let clen = chunk.len();
+                        max_frame_ref.fetch_max(clen, Ordering::AcqRel);
+                        let _ = req_body.flow_control().release_capacity(clen);
+                    }
+
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send_stream = respond.send_response(resp, false).unwrap();
+
+                    // Push 2.5 MiB (`> 2x H2_LOW_RAM_CONN_WINDOW`) on every stream.
+                    let total_bytes = 2560 * 1024;
+                    let mut offset = 0usize;
+                    while offset < total_bytes {
+                        let want = (total_bytes - offset).min(32 * 1024);
+                        send_stream.reserve_capacity(want);
+                        let Some(Ok(cap)) =
+                            std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await
+                        else {
+                            break;
+                        };
+                        if cap == 0 {
+                            continue;
+                        }
+                        let take = cap.min(want);
+                        let chunk: Vec<u8> = (offset..offset + take)
+                            .map(|i| ((i ^ 0x5a) % 251) as u8)
+                            .collect();
+                        offset += take;
+                        if path.starts_with("/stall") {
+                            stalled_sent_ref.fetch_add(take, Ordering::AcqRel);
+                        }
+                        if send_stream
+                            .send_data(Bytes::from(chunk), offset >= total_bytes)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut h2_builder = h2::client::Builder::new();
+        crate::configure_low_ram_h2_client(&mut h2_builder);
+        let (send_req, h2_conn) = h2_builder.handshake::<_, Bytes>(client_io).await.unwrap();
+        let conn_driver = tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        // 1. Open 4 multiplexed streams (`4 * 256 KiB = 1024 KiB == H2_LOW_RAM_CONN_WINDOW`)
+        //    that receive response headers, read 0 body bytes, and NEVER release capacity!
+        //    Without `connection_window_on_receive_up_to`, 4 * 256 KiB exhausts 100% of the
+        //    1 MiB connection window and deadlocks all sibling streams on this H2 connection!
+        let mut stalled_bodies: Vec<h2::RecvStream> = Vec::with_capacity(4);
+        for idx in 0..4 {
+            let mut ready = send_req.clone().ready().await.unwrap();
+            let req = Request::builder()
+                .method("POST")
+                .version(Version::HTTP_2)
+                .uri(format!("https://example.org/stall/{idx}"))
+                .body(())
+                .unwrap();
+            let (resp_fut, _send_s) = ready.send_request(req, true).unwrap();
+            let resp = resp_fut.await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            stalled_bodies.push(resp.into_body());
+        }
+
+        // Wait until all 4 stalled streams have saturated their 256 KiB per-stream windows (1 MiB total unread).
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while stalled_server_sent.load(Ordering::Acquire) < 4 * (crate::H2_LOW_RAM_STREAM_WINDOW as usize)
+            && tokio::time::Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let held_unread = stalled_server_sent.load(Ordering::Acquire);
+        assert_eq!(
+            held_unread,
+            4 * (crate::H2_LOW_RAM_STREAM_WINDOW as usize),
+            "each stalled stream must saturate at its 256 KiB stream window without unbounded buffering"
+        );
+
+        // 2. While those 4 sibling streams remain completely stalled holding 1 MiB unread,
+        //    open a 5th sibling `GrpcStream`-style stream on the SAME H2 connection, send a
+        //    96 KiB uplink chunk (verifying 16 KiB DATA frame alignment), and drain all 2.5 MiB!
+        let mut ready = send_req.clone().ready().await.unwrap();
+        let active_req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("https://example.org/active")
+            .body(())
+            .unwrap();
+        let (active_resp_fut, mut active_send) = ready.send_request(active_req, false).unwrap();
+
+        let mut uplink_payload = Bytes::from(vec![0x42u8; 96 * 1024]);
+        while !uplink_payload.is_empty() {
+            let want = uplink_payload.len();
+            active_send.reserve_capacity(want);
+            let cap = std::future::poll_fn(|cx| active_send.poll_capacity(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let take = cap.min(uplink_payload.len());
+            let part = uplink_payload.split_to(take);
+            active_send
+                .send_data(part, uplink_payload.is_empty())
+                .unwrap();
+        }
+
+        let active_transfer = tokio::time::timeout(Duration::from_secs(5), async {
+            let resp = active_resp_fut.await.unwrap();
+            let mut body = resp.into_body();
+            let mut received = Vec::with_capacity(2560 * 1024);
+            while let Some(chunk_res) = body.data().await {
+                let chunk = chunk_res.unwrap();
+                assert!(
+                    chunk.len() <= crate::H2_TLS_RECORD_FRAME_SIZE as usize,
+                    "inbound DATA frame {} exceeded 16 KiB max_frame_size",
+                    chunk.len()
+                );
+                received.extend_from_slice(&chunk);
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            received
+        })
+        .await
+        .expect("active sibling H2 stream must NOT stall when sibling streams stop reading");
+
+        assert_eq!(active_transfer.len(), 2560 * 1024);
+        for (i, &b) in active_transfer.iter().enumerate() {
+            if b != ((i ^ 0x5a) % 251) as u8 {
+                panic!("sibling stream payload mismatch at offset {i}");
+            }
+        }
+
+        let observed_max_client_frame = max_client_data_frame.load(Ordering::Acquire);
+        assert!(
+            observed_max_client_frame > 0
+                && observed_max_client_frame <= crate::H2_TLS_RECORD_FRAME_SIZE as usize,
+            "outbound client DATA frames must be <= 16 KiB TLS-record-aligned, got {observed_max_client_frame}"
+        );
+
+        // Keep `stalled_bodies` alive until after active sibling finishes so no RST_STREAM freed their credit early!
+        assert_eq!(stalled_bodies.len(), 4);
+        drop(stalled_bodies);
+        let mut sink = tokio::io::sink();
+        let _ = sink.flush().await;
+        conn_driver.abort();
         srv_task.abort();
     }
 }

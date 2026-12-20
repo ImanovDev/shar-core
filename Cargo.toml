@@ -8,6 +8,13 @@ members = [
     "crates/sc-tun",
     "crates/sc-ffi",
 ]
+exclude = [
+    "vendor/smoltcp",
+    "vendor/quinn-proto",
+    "vendor/h2",
+    "vendor/h3",
+    "vendor/qpack",
+]
 
 [workspace.package]
 version = "0.2.0"
@@ -79,7 +86,7 @@ rand = "0.8"
 subtle = "2"
 
 # Userspace TCP/IP stack & OS sockets
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 socket2 = { version = "0.5", features = ["all"] }
 libc = "0.2"
 parking_lot = "0.12"
@@ -90,3 +97,10 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[patch.crates-io]
+smoltcp = { path = "vendor/smoltcp" }
+quinn-proto = { path = "vendor/quinn-proto" }
+h2 = { path = "vendor/h2" }
+h3 = { path = "vendor/h3" }
+qpack = { path = "vendor/qpack" }

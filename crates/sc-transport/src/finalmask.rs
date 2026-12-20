@@ -2430,9 +2430,7 @@ impl UdpHopSocket {
             crate::bind_udp_to_interface(&std_sock, is_v6, iface)
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
-        let runtime = quinn::default_runtime()
-            .ok_or_else(|| io::Error::other("no tokio runtime available for quinn"))?;
-        runtime.wrap_udp_socket(std_sock)
+        crate::wrap_quinn_std_udp_socket(std_sock)
     }
 
     fn maybe_hop_locked(&self, state: &mut UdpHopState, now: Instant) -> Option<Waker> {
