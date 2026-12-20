@@ -1,6 +1,7 @@
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -919,6 +920,15 @@ pub fn canonical_xray_key(raw: &str) -> Option<&'static str> {
         "id" => "id",
         "flow" => "flow",
         "encryption" => "encryption",
+        "decryption" => "decryption",
+        "fallbacks" => "fallbacks",
+        "alterid" => "alterId",
+        "level" => "level",
+        "email" => "email",
+        "cipher" => "cipher",
+        "sni" => "sni",
+        "allowinsecure" => "allowInsecure",
+        "mtu" => "mtu",
         "testseed" => "testseed",
         "method" => "method",
         "targetstrategy" => "targetStrategy",
@@ -937,14 +947,17 @@ pub fn canonical_xray_key(raw: &str) -> Option<&'static str> {
         "security" => "security",
         "tlssettings" => "tlsSettings",
         "servername" => "serverName",
+        "servernames" => "serverNames",
         "alpn" => "alpn",
         "fingerprint" => "fingerprint",
         "pinnedpeercertsha256" => "pinnedPeerCertSha256",
         "verifypeercertbyname" => "verifyPeerCertByName",
         "realitysettings" => "realitySettings",
         "publickey" => "publicKey",
+        "privatekey" => "privateKey",
         "password" => "password",
         "shortid" => "shortId",
+        "shortids" => "shortIds",
         "spiderx" => "spiderX",
         "mldsa65verify" => "mldsa65Verify",
         "wssettings" => "wsSettings",
@@ -1089,83 +1102,187 @@ fn next_scope_for_child(scope: KeyCanonScope, canonical_key: &str) -> KeyCanonSc
     }
 }
 
-fn canonicalize_in_scope(val: &mut Value, scope: KeyCanonScope) {
-    match val {
-        Value::Array(arr) => {
-            for item in arr {
-                canonicalize_in_scope(item, KeyCanonScope::General);
+/// Strip Xray-style JSON comments (`// ...`, `# ...`, and `/* ... */`) outside string literals
+/// while preserving string contents verbatim and keeping line numbers intact.
+///
+/// Returns `Cow::Borrowed(raw)` without allocating whenever no comments occur outside strings.
+pub fn strip_json_comments(raw: &str) -> Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    if !bytes.contains(&b'/') && !bytes.contains(&b'#') {
+        return Cow::Borrowed(raw);
+    }
+
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    let mut in_string = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                if i + 1 < len && bytes[i + 1].is_ascii() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
             }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
         }
-        Value::Object(map) => {
-            let needs_rename = map
-                .keys()
-                .any(|k| matches!(canonical_xray_key(k), Some(canon) if canon != k));
 
-            if !needs_rename {
-                for (k, child) in map.iter_mut() {
-                    if !should_preserve_child_map_keys(scope, k) {
-                        canonicalize_in_scope(child, next_scope_for_child(scope, k));
-                    }
-                }
-                return;
-            }
-
-            let old_entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
-            let mut new_map = Map::with_capacity(old_entries.len());
-            let mut deferred: Vec<(&'static str, Value)> = Vec::new();
-
-            // Pass 1: preserve exact canonical keys (and unknown keys) first, matching Go `encoding/json`
-            // precedence where an exact-case struct field match wins over a folded match.
-            for (k, mut v) in old_entries {
-                match canonical_xray_key(&k) {
-                    Some(canon) if canon == k => {
-                        if !should_preserve_child_map_keys(scope, canon) {
-                            canonicalize_in_scope(&mut v, next_scope_for_child(scope, canon));
-                        }
-                        new_map.insert(k, v);
-                    }
-                    Some(canon) => {
-                        deferred.push((canon, v));
-                    }
-                    None => {
-                        canonicalize_in_scope(&mut v, KeyCanonScope::General);
-                        new_map.insert(k, v);
-                    }
-                }
-            }
-
-            // Pass 2: insert folded keys whose canonical target was not already present verbatim.
-            for (canon, mut v) in deferred {
-                if !new_map.contains_key(canon) {
-                    if !should_preserve_child_map_keys(scope, canon) {
-                        canonicalize_in_scope(&mut v, next_scope_for_child(scope, canon));
-                    }
-                    new_map.insert(canon.to_owned(), v);
-                }
-            }
-
-            *map = new_map;
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
         }
-        _ => {}
+
+        // Line comment: `// ...` or `# ...`
+        if b == b'#' || (b == b'/' && i + 1 < len && bytes[i + 1] == b'/') {
+            let buf = out.get_or_insert_with(|| String::with_capacity(len));
+            buf.push_str(&raw[last_copied..i]);
+            i += if b == b'#' { 1 } else { 2 };
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            last_copied = i;
+            continue;
+        }
+
+        // Block comment: `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let comment_start = i;
+            let mut j = i + 2;
+            let mut closed = false;
+            while j + 1 < len {
+                if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    j += 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                buf.push_str(&raw[last_copied..comment_start]);
+                let mut emitted_ws = false;
+                for &cb in &bytes[comment_start..j] {
+                    if cb == b'\n' {
+                        buf.push('\n');
+                        emitted_ws = true;
+                    }
+                }
+                if !emitted_ws {
+                    buf.push(' ');
+                }
+                i = j;
+                last_copied = j;
+                continue;
+            }
+            // Leave unclosed `/*` verbatim so downstream JSON parsing reports a clean syntax error.
+            i += 2;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    match out {
+        None => Cow::Borrowed(raw),
+        Some(mut buf) => {
+            buf.push_str(&raw[last_copied..]);
+            Cow::Owned(buf)
+        }
     }
 }
 
-/// Recursively canonicalize Xray structural JSON keys to `camelCase` while leaving user-data
-/// dictionaries (`env`, `dns.hosts`, `wsSettings.headers`, `xhttpSettings.headers`, `attrs`) untouched.
+/// Iteratively canonicalize Xray structural JSON keys to `camelCase` while leaving user-data
+/// dictionaries (`env`, `dns.hosts`, `wsSettings.headers`, `xhttpSettings.headers`, `attrs`)
+/// untouched. Safe for arbitrarily deep JSON trees on small mobile thread stacks (e.g. 128 KiB).
 pub fn canonicalize_xray_json_keys(val: &mut Value) {
-    canonicalize_in_scope(val, KeyCanonScope::Root);
+    let mut stack: Vec<(&mut Value, KeyCanonScope)> = vec![(val, KeyCanonScope::Root)];
+    while let Some((cur, scope)) = stack.pop() {
+        match cur {
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    stack.push((item, KeyCanonScope::General));
+                }
+            }
+            Value::Object(map) => {
+                let needs_rename = map
+                    .keys()
+                    .any(|k| matches!(canonical_xray_key(k), Some(canon) if canon != k));
+
+                if needs_rename {
+                    let old_entries: Vec<(String, Value)> =
+                        std::mem::take(map).into_iter().collect();
+                    let mut new_map = Map::with_capacity(old_entries.len());
+                    let mut deferred: Vec<(&'static str, Value)> = Vec::new();
+
+                    // Pass 1: preserve exact canonical keys (and unknown keys) first, matching Go `encoding/json`
+                    // precedence where an exact-case struct field match wins over a folded match.
+                    for (k, v) in old_entries {
+                        match canonical_xray_key(&k) {
+                            Some(canon) if canon == k => {
+                                new_map.insert(k, v);
+                            }
+                            Some(canon) => {
+                                deferred.push((canon, v));
+                            }
+                            None => {
+                                new_map.insert(k, v);
+                            }
+                        }
+                    }
+
+                    // Pass 2: insert folded keys whose canonical target was not already present verbatim.
+                    for (canon, v) in deferred {
+                        if !new_map.contains_key(canon) {
+                            new_map.insert(canon.to_owned(), v);
+                        } else {
+                            crate::drop_value_iterative(v);
+                        }
+                    }
+
+                    *map = new_map;
+                }
+
+                for (k, child) in map.iter_mut() {
+                    if !should_preserve_child_map_keys(scope, k) {
+                        stack.push((child, next_scope_for_child(scope, k)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-/// Parse an Xray JSON configuration string with full recursive case-insensitive key canonicalization.
+/// Parse an Xray JSON configuration string with comment stripping, mobile-stack-safe
+/// deserialization, and iterative case-insensitive key canonicalization.
 pub fn parse_engine_config(raw_json: &str) -> std::result::Result<EngineConfig, String> {
-    let trimmed = raw_json.trim();
+    let stripped = strip_json_comments(raw_json);
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
         return Err("Xray JSON is empty".into());
     }
-    let mut val: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("invalid config json: {e}"))?;
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    let mut val = Value::deserialize(serde_stacker::Deserializer::new(&mut de))
+        .map_err(|e| format!("invalid config json: {e}"))?;
+    if let Err(e) = de.end() {
+        crate::drop_value_iterative(val);
+        return Err(format!("invalid config json: {e}"));
+    }
     canonicalize_xray_json_keys(&mut val);
-    serde_json::from_value::<EngineConfig>(val).map_err(|e| format!("invalid config json: {e}"))
+    let res = EngineConfig::deserialize(serde_stacker::Deserializer::new(&val))
+        .map_err(|e| format!("invalid config json: {e}"));
+    crate::drop_value_iterative(val);
+    res
 }
 
 #[cfg(test)]
