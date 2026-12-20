@@ -8,10 +8,13 @@ This specification defines the exact wire protocol, FFI boundary, concurrency mo
 
 ### 1.1 Entry Symbols
 - **C ABI (`SharCore.h`, Apple & POSIX)**:
-  - `char *sc_engine_invoke(const char *request_json)` — takes a UTF-8 NUL-terminated JSON string and returns a heap-allocated NUL-terminated UTF-8 JSON string.
-  - `void sc_engine_free_str(char *ptr)` — frees the string returned by `sc_engine_invoke`.
+  - `char *sc_engine_invoke(const char *request_json)` — takes a UTF-8 NUL-terminated JSON string (bounded via `strnlen` to `16 MiB + 1`) and returns a heap-allocated NUL-terminated UTF-8 JSON string.
+  - `void sc_engine_free_str(char *ptr)` — frees strings returned by `sc_engine_invoke` or `sc_engine_start_with_packets` (`out_error`).
   - `void sc_engine_register_protector(bool (*cb)(int fd, void *ctx), void *ctx)` — optional global outbound socket protector (`cb == NULL` clears).
-  - `void sc_engine_set_dns(const char *endpoint)` / `void sc_engine_reset_dns(void)` — optional comma-separated physical bootstrap DNS servers queried over protected sockets.
+  - `void sc_engine_set_dns(const char *endpoint)` / `void sc_engine_reset_dns(void)` — optional comma-separated physical bootstrap DNS servers queried over protected sockets (non-empty unparseable input fails closed so outbound bootstrap resolution never leaks through OS/public DNS).
+  - `bool sc_engine_start_with_packets(const char *config_json, size_t config_len, const char *tun_tag, size_t max_packets, size_t max_bytes, ScPacketEndpoint **out_endpoint, char **out_error)` — starts the singleton managed engine attached to an in-memory raw Layer-3 `ScPacketEndpoint` (`OK=0`, `EMPTY=1`, `FULL=2`, `CLOSED=3`, `INVALID=4`, `TOO_LARGE=5`, `BUFFER_TOO_SMALL=6`).
+  - `void sc_engine_stop(void)` — stops the singleton managed engine.
+  - `int32_t sc_packet_send(const ScPacketEndpoint *ep, const uint8_t *packet, size_t len)` / `int32_t sc_packet_recv(const ScPacketEndpoint *ep, uint8_t *buf, size_t cap, size_t *out_len, uint32_t timeout_ms)` (passing `(NULL, 0)` performs a non-destructive `BUFFER_TOO_SMALL=6` size peek into `*out_len`) / `uint64_t sc_packet_output_dropped(const ScPacketEndpoint *ep)` / `void sc_packet_close(const ScPacketEndpoint *ep)` / `void sc_packet_free(ScPacketEndpoint *ep)`.
 - **Android JNI (`SharCore.aar`, `dev.imanov.sharcore.SharCore`)**:
   - `SharCore.invoke(String requestJson) -> String`
   - `SharCore.registerProtector(SocketProtector protector)` / `SharCore.clearProtector()` (`boolean protectFd(int fd)` — wired to `android.net.VpnService#protect(int)`)
@@ -260,7 +263,7 @@ Synchronously HTTP-HEAD probes up to 5 outbound configs in a single temporary pr
 ---
 
 ### 4.8 `pingStreamStart`
-Validates and starts an asynchronous sliding-window probe job over up to 64 items, returning immediately with a job ID.
+Validates and starts an asynchronous sliding-window probe job over up to 128 items, returning immediately with a job ID.
 - **Request Payload (`PingStreamStartRequest`)**:
   ```json
   {
@@ -270,14 +273,16 @@ Validates and starts an asynchronous sliding-window probe job over up to 64 item
     "timeout": 5,
     "url": "https://www.gstatic.com/generate_204",
     "method": "HEAD",
-    "concurrency": 4
+    "concurrency": 4,
+    "interfaceName": "en0"
   }
   ```
   - `group` (`int`, `omitempty`, default `0`): if `> 0`, items sharing the same `group` belong to one server; the first successful probe in the group cancels the group context, marking uncompleted siblings `"skipped"`.
   - `method` (`string`, `omitempty`): `""` defaults to `"HEAD"`. Allowed: `""`, `"HEAD"`, `"GET"`.
+  - `interfaceName` (`string`, `omitempty`): optional physical network interface (e.g. `"en0"`, `"pdp_ip0"`); rejects virtual tunnel interfaces (`utun*`, `tun*`, `tap*`, `ppp*`, `ipsec*`, `wg*`) and resolves probe hostnames on Apple platforms directly via `<dns_sd.h>` `DNSServiceGetAddrInfo` scoped to `if_nametoindex(interfaceName)`.
 - **Validation Limits & Exact Error Strings**:
   1. `len(configs) == 0` -> `"ping stream configs are empty"`
-  2. `len(configs) > 64` (`maxPingStreamConfigs = 64`) -> `"ping stream contains more than 64 configs"`
+  2. `len(configs) > 128` (`maxPingStreamConfigs = 128`) -> `"ping stream contains more than 128 configs"`
   3. `timeout <= 0 || timeout > 30` (`maxPingStreamTimeout = 30`) -> `"ping stream timeout must be within 1...30"`
   4. `concurrency <= 0 || concurrency > 16` (`maxPingStreamConcurrency = 16`) -> `"ping stream concurrency must be within 1...16"`
   5. `method != "" && method != "HEAD" && method != "GET"` -> `"ping stream method must be HEAD or GET"`
@@ -686,6 +691,8 @@ In addition to `queryStats` (cumulative totals), `sc-ffi` implements the Android
 - `pingBatch`: supports optional `"method": "HEAD" | "GET"` (`"HEAD"` default; `"GET"` drains up to 64 KiB of response body).
 - `pingBatchStart` / `pingBatchPoll`: caller-supplied `"id"` wrapper around `PingStreamRegistry` returning `{ "finished": bool, "results": [{ "done": bool, "success": bool, "delay": int64, "error"?: string }] }`.
 - `runtimeStats` resident memory: uses `task_info(MACH_TASK_BASIC_INFO)` (`phys_footprint` / `resident_size`) on Apple platforms and `/proc/self/statm` (`VmRSS`) on Linux/Android.
+- `releaseMemory`: `{}` -> `{}` (triggers platform allocator page relief — `malloc_zone_pressure_relief(NULL, 0)` on Apple, `dlsym("mallopt")` `M_PURGE_ALL`/`M_PURGE` on Android API 24+, and `malloc_trim(0)` on glibc Linux).
+- `countGeoData`: `{ "name"?: string, "geoType"?: "ip" | "domain", "datDir": string }` -> `{ "categoryCount": usize, "ruleCount": usize, "codes": [{ "code": string, "ruleCount": usize }] }` (streaming protobuf counter over `<name>.dat`, bounded to 64 MiB per entry; errors `"missing datDir"` if `datDir == ""`).
 
 ---
 
@@ -696,4 +703,3 @@ For completeness, `invoke.go` / `invoke_model.go` also define these non-tunnel u
 - `convertShareLinksToXrayJson`: `{ "text"?: string, "age"?: { "secretKey"?: string } }` -> Xray JSON object
 - `convertXrayJsonToShareLinks`: `{ "xrayJson"?: string }` -> `{ "links"?: string }`
 - `generateAgeKeyPair`: `{ "keyType"?: "x25519" | "hybrid" }` -> `{ "secretKey"?: string, "publicKey"?: string }`
-- `countGeoData`: `{ "name"?: string, "geoType"?: string, "datDir"?: string }` -> `{}` (errors `"missing datDir"` if `datDir == ""`)

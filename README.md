@@ -26,11 +26,12 @@ Designed from the ground up for constrained mobile sandboxes — Apple's `NEPack
   - Parallel HTTP/2 RFC 8484 DoH + `singleflight` deduplication, `dns.hosts` static & CNAME overrides (including SafeSearch VIP synthesis and `TYPE 65` HTTPS/SVCB suppression), zero-leak tunnel routing
   - Load balancers (`random`, `roundRobin`, `leastPing`, `leastLoad`) with `observatory` and `burstObservatory` background probes
 - **Direct Userspace Tunnel (`sc-tun`)**:
-  - `smoltcp` IPv4/IPv6 TCP/IP stack directly over Darwin `utun` (`[0,0,0,2]`/`[0,0,0,30]` family header) and Linux/Android `VpnService` (`IFF_NO_PI` raw Layer-3 `env.xray.tun.fd`) with two-tier socket buffers, `4 MiB` global queue budget, and 64-flow Full-Cone UDP NAT
-  - Local `SOCKS5` (RFC 1928/1929 + `UDP ASSOCIATE`), `HTTP CONNECT`, and `mixed` inbound servers
+  - `smoltcp` IPv4/IPv6 TCP/IP stack (200 ms min RTO, TCP SACK, growable ring buffers, heap out-of-order `Assembler`) over Darwin `utun` (`[0,0,0,2]`/`[0,0,0,30]` family header), Linux/Android `VpnService` (`IFF_NO_PI` raw Layer-3 `env.xray.tun.fd`), or direct host-driven Layer-3 packet queues (`PacketEndpoint` C ABI for `NEPacketTunnelFlow`)
+  - RFC-compliant `ICMPv4 (3,13)` / `ICMPv6 (1,1)` Administratively Prohibited synthesis (100/s token bucket) on blocked UDP/QUIC flows for instant browser TCP/TLS fallback
+  - Local `SOCKS5` (RFC 1928/1929 + `UDP ASSOCIATE`), `HTTP CONNECT`, and `mixed` inbound servers with 96-slot accept backpressure and half-close idle timeouts
 - **Neutral C & Android JNI ABI (`sc-ffi`)**:
-  - Exported C ABI (`sc_engine_invoke`, `sc_engine_free_str`, `sc_engine_register_protector`, `sc_engine_set_dns`, `sc_engine_reset_dns`) and Android JNI (`dev.imanov.sharcore.SharCore`, `SocketProtector`), all guarded by `catch_unwind`
-  - Full `Invoke` `apiVersion = 3` JSON contract (`runXray`, `stopXray`, `getXrayState`, `xrayVersion`, `testXray`, `getFreePorts`, `queryStats`, `trafficStats`, `queryBlocked`, `balancerStatus`, `pingBatch`, `pingBatchStart`/`Poll`, `pingStreamStart`/`Poll`/`Cancel`, `healthSnapshot`/`Wait`, `runtimeStats`, `shedConns`)
+  - Exported C ABI (`sc_engine_invoke`, `sc_engine_free_str`, `sc_engine_register_protector`, `sc_engine_set_dns`, `sc_engine_reset_dns`, plus raw L3 packet tunnel `sc_engine_start_with_packets`, `sc_engine_stop`, `sc_packet_send`, `sc_packet_recv`, `sc_packet_output_dropped`, `sc_packet_close`, `sc_packet_free`) and Android JNI (`dev.imanov.sharcore.SharCore`, `SocketProtector`), all guarded by `catch_unwind` (`panic = "unwind"`), bounded `strnlen`, 128-level JSON depth & `128 KiB` mobile thread stack guards, and host-callback reentrancy checks
+  - Full `Invoke` `apiVersion = 3` JSON contract (`runXray`, `stopXray`, `getXrayState`, `xrayVersion`, `testXray`, `getFreePorts`, `countGeoData`, `releaseMemory`, `queryStats`, `trafficStats`, `queryBlocked`, `balancerStatus`, `pingBatch`, `pingBatchStart`/`Poll`, `pingStreamStart`/`Poll`/`Cancel` up to 128 configs with Apple `<dns_sd.h>` physical-interface DNS binding, `healthSnapshot`/`Wait`, `runtimeStats`, `shedConns`)
 
 ---
 
