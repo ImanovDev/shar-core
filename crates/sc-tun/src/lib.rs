@@ -1,10 +1,14 @@
 //! Inbound tunnel layer: smoltcp userspace IPv4/IPv6 over utun fd + local SOCKS5/HTTP inbound.
 
+pub mod icmp_reject;
+pub mod packet_endpoint;
 pub mod socks;
 pub mod utun;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+
+pub use packet_endpoint::{DEFAULT_MAX_PACKET_SIZE, PacketEndpoint, PacketStatus};
 
 use sc_proto as _;
 use sc_router::dns::RouterDnsResolver;
@@ -125,4 +129,29 @@ pub async fn start_inbound(
             "unsupported inbound protocol '{other}'"
         ))),
     }
+}
+
+/// Start a `tun` userspace TCP/IP + Full-Cone UDP stack bound to an in-memory raw Layer-3
+/// [`PacketEndpoint`] (without any OS `utun` file descriptor or 4-byte Darwin family prefix).
+pub async fn start_inbound_with_packets(
+    cfg: &InboundConfig,
+    endpoint: Arc<PacketEndpoint>,
+    dispatcher: Arc<dyn TrafficDispatcher>,
+    dns_resolver: Option<Arc<RouterDnsResolver>>,
+) -> Result<InboundServerHandle> {
+    let proto = cfg.protocol.trim().to_ascii_lowercase();
+    if proto != "tun" {
+        return Err(ScError::Config(format!(
+            "PacketEndpoint requires inbound protocol 'tun', got '{proto}'"
+        )));
+    }
+    let inner =
+        utun::start_utun_inbound_with_packets(cfg, endpoint, dispatcher, dns_resolver).await?;
+    Ok(InboundServerHandle {
+        local_addr: None,
+        shutdown_tx: inner.shutdown_tx,
+        shed_udp: inner.shed_udp,
+        count_udp: inner.count_udp,
+        task: inner.loop_task,
+    })
 }

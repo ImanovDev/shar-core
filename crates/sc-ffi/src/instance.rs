@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use sc_proto::build_outbound;
 use sc_router::{RouterDnsResolver, RouterEngine};
-use sc_tun::{InboundServerHandle, start_inbound};
+use sc_tun::{InboundServerHandle, PacketEndpoint, start_inbound, start_inbound_with_packets};
 use sc_types::config::EngineConfig;
 use sc_types::{DnsResolver, OutboundHandler, SystemDnsResolver};
 use parking_lot::Mutex;
@@ -125,10 +125,14 @@ pub struct ManagedInstance {
     pub shared: Arc<SharedInstanceState>,
     pub ordered_outbounds: Vec<Arc<dyn OutboundHandler>>,
     pub non_default_blackholes: Vec<(String, Arc<dyn OutboundHandler>)>,
+    pub packet_endpoint: Option<Arc<PacketEndpoint>>,
 }
 
 impl ManagedInstance {
     pub async fn shutdown(self) {
+        if let Some(ref ep) = self.packet_endpoint {
+            ep.close();
+        }
         // Cancel and wake all active client streams immediately so inbound tasks exit promptly.
         for ob in &self.ordered_outbounds {
             let _ = ob.telemetry().close_all_flows();
@@ -136,6 +140,9 @@ impl ManagedInstance {
         let inbounds = std::mem::take(&mut *self.shared.inbounds.lock());
         for inb in inbounds {
             inb.shutdown().await;
+        }
+        if let Some(ref ep) = self.packet_endpoint {
+            ep.close();
         }
         self.shared.router.shutdown();
         for ob in &self.ordered_outbounds {
@@ -306,6 +313,121 @@ pub async fn start_managed_instance(
         shared,
         ordered_outbounds: prepared.ordered_outbounds,
         non_default_blackholes: prepared.non_default_blackholes,
+        packet_endpoint: None,
+    })
+}
+
+pub async fn start_managed_instance_with_packets(
+    prepared: PreparedCore,
+    tun_tag: &str,
+    endpoint: Arc<PacketEndpoint>,
+) -> std::result::Result<ManagedInstance, String> {
+    let wanted = tun_tag.trim();
+    let target_idx = if wanted.is_empty() {
+        let tun_indices: Vec<usize> = prepared
+            .cfg
+            .inbounds
+            .iter()
+            .enumerate()
+            .filter(|(_, inb)| inb.protocol.trim().eq_ignore_ascii_case("tun"))
+            .map(|(idx, _)| idx)
+            .collect();
+        match tun_indices.as_slice() {
+            [] => {
+                prepared.shutdown_unused();
+                return Err("config has no tun inbound".to_string());
+            }
+            [only] => *only,
+            _ => {
+                prepared.shutdown_unused();
+                return Err(
+                    "multiple tun inbounds configured; explicit tun_tag is required".to_string(),
+                );
+            }
+        }
+    } else {
+        let matching: Vec<usize> = prepared
+            .cfg
+            .inbounds
+            .iter()
+            .enumerate()
+            .filter(|(_, inb)| inb.tag.as_deref() == Some(wanted))
+            .map(|(idx, _)| idx)
+            .collect();
+        match matching.as_slice() {
+            [] => {
+                prepared.shutdown_unused();
+                return Err(format!("tun inbound tag '{wanted}' not found"));
+            }
+            [only] => {
+                let proto = prepared.cfg.inbounds[*only].protocol.trim().to_string();
+                if !proto.eq_ignore_ascii_case("tun") {
+                    prepared.shutdown_unused();
+                    return Err(format!(
+                        "inbound '{wanted}' has protocol '{proto}', expected 'tun'"
+                    ));
+                }
+                *only
+            }
+            _ => {
+                prepared.shutdown_unused();
+                return Err(format!("duplicate inbound tag '{wanted}'"));
+            }
+        }
+    };
+
+    let mut started_inbounds: Vec<InboundServerHandle> =
+        Vec::with_capacity(prepared.cfg.inbounds.len());
+
+    for (idx, inb_cfg) in prepared.cfg.inbounds.iter().enumerate() {
+        let start_res = if idx == target_idx {
+            start_inbound_with_packets(
+                inb_cfg,
+                Arc::clone(&endpoint),
+                Arc::clone(&prepared.router) as Arc<dyn sc_types::TrafficDispatcher>,
+                Some(Arc::clone(&prepared.dns_resolver)),
+            )
+            .await
+        } else {
+            start_inbound(
+                inb_cfg,
+                prepared.tun_fd,
+                Arc::clone(&prepared.router) as Arc<dyn sc_types::TrafficDispatcher>,
+                Some(Arc::clone(&prepared.dns_resolver)),
+            )
+            .await
+        };
+
+        match start_res {
+            Ok(handle) => started_inbounds.push(handle),
+            Err(err) => {
+                endpoint.close();
+                for h in started_inbounds {
+                    h.shutdown().await;
+                }
+                prepared.router.shutdown();
+                for ob in &prepared.ordered_outbounds {
+                    ob.shutdown();
+                    let _ = ob.telemetry().close_all_flows();
+                }
+                return Err(format!("failed to start inbound: {err}"));
+            }
+        }
+    }
+
+    let shared = Arc::new(SharedInstanceState {
+        dns_resolver: prepared.dns_resolver,
+        router: prepared.router,
+        ordered_outbounds: prepared.ordered_outbounds.clone(),
+        inbounds: Mutex::new(started_inbounds),
+        traffic_baseline: Mutex::new(HashMap::new()),
+    });
+
+    Ok(ManagedInstance {
+        shared,
+        ordered_outbounds: prepared.ordered_outbounds,
+        non_default_blackholes: prepared.non_default_blackholes,
+        packet_endpoint: Some(endpoint),
     })
 }
 

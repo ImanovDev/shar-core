@@ -32,6 +32,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::icmp_reject::{IcmpRejectRateLimiter, build_icmp_admin_prohibited};
+use crate::packet_endpoint::PacketEndpoint;
+
 pub const DARWIN_UTUN_AF_INET: [u8; 4] = [0, 0, 0, 2];
 pub const DARWIN_UTUN_AF_INET6: [u8; 4] = [0, 0, 0, 30];
 
@@ -150,17 +153,24 @@ fn resolve_tun_fd(cfg: &InboundConfig, explicit_fd: Option<i32>) -> Result<RawFd
 
 struct VirtualTunDevice {
     mtu: usize,
+    darwin_framing: bool,
     rx_queue: VecDeque<Vec<u8>>,
     rx_bytes: usize,
-    /// Pre-framed `[4B Darwin family || IP packet]` frames ready for direct `write()` to `utun`.
+    /// Outgoing frames (`[4B Darwin family || IP packet]` on Darwin `utun`, raw L3 IP on `PacketEndpoint` / Linux / Android).
     tx_queue: VecDeque<Vec<u8>>,
     tx_bytes: usize,
 }
 
 impl VirtualTunDevice {
+    #[cfg(test)]
     fn new(mtu: usize) -> Self {
+        Self::new_with_framing(mtu, cfg!(target_vendor = "apple"))
+    }
+
+    fn new_with_framing(mtu: usize, darwin_framing: bool) -> Self {
         Self {
             mtu,
+            darwin_framing,
             rx_queue: VecDeque::with_capacity(64),
             rx_bytes: 0,
             tx_queue: VecDeque::with_capacity(64),
@@ -200,6 +210,7 @@ impl RxToken for VecRxToken {
 struct FramedTxToken<'a> {
     tx_queue: &'a mut VecDeque<Vec<u8>>,
     tx_bytes: &'a mut usize,
+    darwin_framing: bool,
 }
 
 impl<'a> TxToken for FramedTxToken<'a> {
@@ -207,8 +218,7 @@ impl<'a> TxToken for FramedTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        #[cfg(target_vendor = "apple")]
-        {
+        if self.darwin_framing {
             let mut framed = vec![0u8; 4 + len];
             let res = f(&mut framed[4..]);
             if let Some(&first_ip_byte) = framed.get(4) {
@@ -224,9 +234,7 @@ impl<'a> TxToken for FramedTxToken<'a> {
                 }
             }
             res
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
+        } else {
             let mut raw = vec![0u8; len];
             let res = f(&mut raw);
             if matches!(raw.first().map(|b| b >> 4), Some(4 | 6)) {
@@ -253,6 +261,7 @@ impl Device for VirtualTunDevice {
             FramedTxToken {
                 tx_queue: &mut self.tx_queue,
                 tx_bytes: &mut self.tx_bytes,
+                darwin_framing: self.darwin_framing,
             },
         ))
     }
@@ -264,6 +273,7 @@ impl Device for VirtualTunDevice {
         Some(FramedTxToken {
             tx_queue: &mut self.tx_queue,
             tx_bytes: &mut self.tx_bytes,
+            darwin_framing: self.darwin_framing,
         })
     }
 
@@ -330,18 +340,50 @@ struct UtunUdpState {
     flows: Mutex<HashMap<SocketAddr, UdpFlowEntry>>,
     /// Zero-buffer 4-second negative cache for blocked/rejected `(src_sa, dst_sa)` pairs.
     rejected: Mutex<HashMap<(SocketAddr, SocketAddr), u64>>,
+    icmp_limiter: IcmpRejectRateLimiter,
+    darwin_framing: bool,
     force_housekeeping: AtomicBool,
     wakeup: Arc<Notify>,
 }
 
 impl UtunUdpState {
-    fn new(wakeup: Arc<Notify>) -> Self {
+    fn new(wakeup: Arc<Notify>, darwin_framing: bool) -> Self {
         Self {
             flows: Mutex::new(HashMap::with_capacity(MAX_UDP_FLOWS)),
             rejected: Mutex::new(HashMap::new()),
+            icmp_limiter: IcmpRejectRateLimiter::default(),
+            darwin_framing,
             force_housekeeping: AtomicBool::new(false),
             wakeup,
         }
+    }
+
+    #[inline]
+    fn build_udp_egress(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        build_egress_udp_ip_packet(src, dst, payload, next_ip_id(), self.darwin_framing)
+    }
+
+    fn emit_icmp_reject(&self, triggering_l3_pkt: &[u8], udp_tx_chan: &mpsc::Sender<Vec<u8>>) {
+        if triggering_l3_pkt.is_empty() || !self.icmp_limiter.allow() {
+            return;
+        }
+        let Some(raw_icmp) = build_icmp_admin_prohibited(triggering_l3_pkt, next_ip_id()) else {
+            return;
+        };
+        let egress = if self.darwin_framing {
+            let Some(framed) = prepend_darwin_utun_header(&raw_icmp) else {
+                return;
+            };
+            framed
+        } else {
+            raw_icmp
+        };
+        let _ = udp_tx_chan.try_send(egress);
     }
 
     fn record_rejected(&self, src_sa: SocketAddr, dst_sa: SocketAddr) {
@@ -464,6 +506,11 @@ pub(crate) struct UtunServerInner {
     pub loop_task: JoinHandle<()>,
 }
 
+enum TunBackend {
+    Fd(AsyncFd<OwnedFd>),
+    Packets(Arc<PacketEndpoint>),
+}
+
 pub(crate) async fn start_utun_inbound(
     cfg: &InboundConfig,
     tun_fd: Option<i32>,
@@ -473,7 +520,24 @@ pub(crate) async fn start_utun_inbound(
     let raw_fd = resolve_tun_fd(cfg, tun_fd)?;
     let dup_fd = duplicate_tun_fd(raw_fd)?;
     let async_fd = unsafe { AsyncFd::register(dup_fd) }.map_err(|e| ScError::Io(e.into()))?;
+    spawn_utun_server(cfg, TunBackend::Fd(async_fd), dispatcher, dns_resolver)
+}
 
+pub(crate) async fn start_utun_inbound_with_packets(
+    cfg: &InboundConfig,
+    endpoint: Arc<PacketEndpoint>,
+    dispatcher: Arc<dyn TrafficDispatcher>,
+    dns_resolver: Option<Arc<RouterDnsResolver>>,
+) -> Result<UtunServerInner> {
+    spawn_utun_server(cfg, TunBackend::Packets(endpoint), dispatcher, dns_resolver)
+}
+
+fn spawn_utun_server(
+    cfg: &InboundConfig,
+    backend: TunBackend,
+    dispatcher: Arc<dyn TrafficDispatcher>,
+    dns_resolver: Option<Arc<RouterDnsResolver>>,
+) -> Result<UtunServerInner> {
     let mtu = cfg
         .settings
         .get("mtu")
@@ -481,6 +545,7 @@ pub(crate) async fn start_utun_inbound(
         .map(|v| (v as usize).clamp(1280, 9000))
         .unwrap_or(DEFAULT_TUN_MTU);
 
+    let darwin_framing = matches!(backend, TunBackend::Fd(_)) && cfg!(target_vendor = "apple");
     let inbound_tag = cfg.tag.clone();
     let sniffing = cfg.sniffing.clone();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -489,7 +554,7 @@ pub(crate) async fn start_utun_inbound(
     NEXT_IPV4_ID.store(seed.max(1), Ordering::Relaxed);
 
     let tcp_wakeup = Arc::new(Notify::new());
-    let udp_state = Arc::new(UtunUdpState::new(Arc::clone(&tcp_wakeup)));
+    let udp_state = Arc::new(UtunUdpState::new(Arc::clone(&tcp_wakeup), darwin_framing));
     let udp_for_shed = Arc::clone(&udp_state);
     let udp_for_count = Arc::clone(&udp_state);
 
@@ -498,8 +563,9 @@ pub(crate) async fn start_utun_inbound(
     let count_udp: crate::CountUdpFn = Arc::new(move || udp_for_count.active_count());
 
     let loop_task = tokio::spawn(run_utun_event_loop(
-        async_fd,
+        backend,
         mtu,
+        darwin_framing,
         inbound_tag,
         sniffing,
         dispatcher,
@@ -533,8 +599,9 @@ fn is_fatal_tun_io_error(err: &io::Error) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_utun_event_loop(
-    async_fd: AsyncFd<OwnedFd>,
+    backend: TunBackend,
     mtu: usize,
+    darwin_framing: bool,
     inbound_tag: Option<String>,
     sniffing: Option<SniffingConfig>,
     dispatcher: Arc<dyn TrafficDispatcher>,
@@ -544,7 +611,7 @@ async fn run_utun_event_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let epoch = Instant::now();
-    let mut device = VirtualTunDevice::new(mtu);
+    let mut device = VirtualTunDevice::new_with_framing(mtu, darwin_framing);
     let mut iface_cfg = IfaceConfig::new(HardwareAddress::Ip);
     iface_cfg.random_seed = rand::thread_rng().r#gen();
     let mut iface = Interface::new(iface_cfg, &mut device, smol_now(epoch));
@@ -565,12 +632,15 @@ async fn run_utun_event_loop(
     let tcp_mem_sem = Arc::new(Semaphore::new(TCP_BRIDGE_BUDGET_KB));
     let dns_intercept_sem = Arc::new(Semaphore::new(MAX_DNS_INTERCEPT_CONCURRENCY));
 
-    // Channel carrying pre-framed `[family_4B || ip_udp_pkt]` datagrams from UDP/DNS tasks back to utun.
+    // Channel carrying outgoing datagrams (`[family_4B || ip_pkt]` on Darwin `utun`, raw L3 IP on `PacketEndpoint`).
     let (udp_tx_chan, mut udp_rx_chan) = mpsc::channel::<Vec<u8>>(UDP_TX_CHAN_CAPACITY);
 
     let mut tun_out_queue: VecDeque<Vec<u8>> = VecDeque::with_capacity(64);
     let mut tun_out_bytes: usize = 0;
-    let mut read_buf = vec![0u8; (mtu + 512).clamp(4096, 65540)];
+    let mut read_buf = match &backend {
+        TunBackend::Fd(_) => vec![0u8; (mtu + 512).clamp(4096, 65540)],
+        TunBackend::Packets(_) => Vec::new(),
+    };
     let mut last_housekeeping = Instant::now();
 
     let want_sniff = sniffing
@@ -578,19 +648,90 @@ async fn run_utun_event_loop(
         .map_or_else(|| dispatcher.sniff_enabled(), |s| s.enabled);
 
     loop {
-        // 1. Move already pre-framed outgoing frames from `smoltcp` device into `tun_out_queue` (zero alloc/copy).
-        while let Some(framed) = device.pop_tx() {
-            push_tun_out_bounded(&mut tun_out_queue, &mut tun_out_bytes, framed);
-        }
-
-        // 2. Drain any ready UDP response frames without awaiting.
-        while let Ok(udp_framed) = udp_rx_chan.try_recv() {
-            push_tun_out_bounded(&mut tun_out_queue, &mut tun_out_bytes, udp_framed);
-        }
-
-        // 3. Flush `tun_out_queue` non-blockingly to `utun` fd.
-        if !flush_tun_out_nonblocking(&async_fd, &mut tun_out_queue, &mut tun_out_bytes) {
-            break;
+        match &backend {
+            TunBackend::Fd(async_fd) => {
+                // 1. Move pre-framed outgoing frames from `smoltcp` device into `tun_out_queue` (zero alloc/copy).
+                while let Some(framed) = device.pop_tx() {
+                    push_tun_out_bounded(&mut tun_out_queue, &mut tun_out_bytes, framed);
+                }
+                // 2. Drain any ready UDP/ICMP response frames without awaiting.
+                while let Ok(udp_framed) = udp_rx_chan.try_recv() {
+                    push_tun_out_bounded(&mut tun_out_queue, &mut tun_out_bytes, udp_framed);
+                }
+                // 3. Flush `tun_out_queue` non-blockingly to `utun` fd.
+                if !flush_tun_out_nonblocking(async_fd, &mut tun_out_queue, &mut tun_out_bytes) {
+                    break;
+                }
+            }
+            TunBackend::Packets(ep) => {
+                while let Some(raw_pkt) = device.pop_tx() {
+                    ep.stack_send(raw_pkt);
+                }
+                while let Ok(udp_pkt) = udp_rx_chan.try_recv() {
+                    ep.stack_send(udp_pkt);
+                }
+                if ep.is_closed() {
+                    break;
+                }
+                let mut drained = 0usize;
+                while drained < MAX_READ_BATCH_PACKETS {
+                    let Some(pkt) = ep.stack_try_recv() else {
+                        break;
+                    };
+                    drained += 1;
+                    if let Some(ip_pkt) = decode_raw_ip_frame(&pkt) {
+                        handle_incoming_ip_packet(
+                            ip_pkt,
+                            epoch,
+                            &mut iface,
+                            &mut device,
+                            &mut sockets,
+                            &mut tcp_sessions,
+                            &udp_state,
+                            &inbound_tag,
+                            want_sniff,
+                            &dispatcher,
+                            &dns_resolver,
+                            &dns_intercept_sem,
+                            &udp_tx_chan,
+                        );
+                        if device.rx_queue.len() >= 64 {
+                            let _ = iface.poll(smol_now(epoch), &mut device, &mut sockets);
+                            while let Some(raw_pkt) = device.pop_tx() {
+                                ep.stack_send(raw_pkt);
+                            }
+                        }
+                    }
+                }
+                if drained > 0 {
+                    let _ = iface.poll(smol_now(epoch), &mut device, &mut sockets);
+                    let dirty = pump_tcp_sessions(
+                        &mut tcp_sessions,
+                        &mut sockets,
+                        &tcp_mem_sem,
+                        &inbound_tag,
+                        want_sniff,
+                        &dispatcher,
+                        &tcp_wakeup,
+                    );
+                    if dirty {
+                        let _ = iface.poll(smol_now(epoch), &mut device, &mut sockets);
+                    }
+                    while let Some(raw_pkt) = device.pop_tx() {
+                        ep.stack_send(raw_pkt);
+                    }
+                    while let Ok(udp_pkt) = udp_rx_chan.try_recv() {
+                        ep.stack_send(udp_pkt);
+                    }
+                    if drained == MAX_READ_BATCH_PACKETS {
+                        if *shutdown_rx.borrow() || ep.is_closed() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                }
+            }
         }
 
         // 4. Periodic or forced housekeeping for expired UDP NAT flows & stale TCP sockets.
@@ -613,90 +754,147 @@ async fn run_utun_event_loop(
         if let Some(Duration::ZERO) = poll_delay {
             // Immediate re-poll requested by smoltcp.
         } else {
-            let has_pending_writes = !tun_out_queue.is_empty();
-            let mut fatal_fd_err = false;
+            match &backend {
+                TunBackend::Fd(async_fd) => {
+                    let has_pending_writes = !tun_out_queue.is_empty();
+                    let mut fatal_fd_err = false;
 
-            tokio::select! {
-                biased;
+                    tokio::select! {
+                        biased;
 
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                wr_res = async_fd.writable(), if has_pending_writes => {
-                    match wr_res {
-                        Ok(mut guard) => {
-                            guard.clear_ready();
-                            if !flush_tun_out_nonblocking(&async_fd, &mut tun_out_queue, &mut tun_out_bytes) {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
                                 break;
                             }
                         }
-                        Err(_) => break,
-                    }
-                }
-                Some(udp_framed) = udp_rx_chan.recv() => {
-                    push_tun_out_bounded(&mut tun_out_queue, &mut tun_out_bytes, udp_framed);
-                }
-                read_guard = async_fd.readable() => {
-                    match read_guard {
-                        Ok(mut guard) => {
-                            let mut batch_pkts = 0usize;
-                            loop {
-                                if batch_pkts >= MAX_READ_BATCH_PACKETS {
-                                    break;
-                                }
-                                match guard.try_io(|inner| read_once_fd(inner.get_ref().as_raw_fd(), &mut read_buf)) {
-                                    Ok(Ok(n)) if n >= 20 => {
-                                        batch_pkts += 1;
-                                        if let Some(ip_pkt) = decode_tun_inbound_frame(&read_buf[..n]) {
-                                            handle_incoming_ip_packet(
-                                                ip_pkt,
-                                                epoch,
-                                                &mut iface,
-                                                &mut device,
-                                                &mut sockets,
-                                                &mut tcp_sessions,
-                                                &udp_state,
-                                                &inbound_tag,
-                                                want_sniff,
-                                                &dispatcher,
-                                                &dns_resolver,
-                                                &dns_intercept_sem,
-                                                &udp_tx_chan,
-                                            );
-                                            if device.rx_queue.len() >= 64 {
-                                                let _ = iface.poll(smol_now(epoch), &mut device, &mut sockets);
-                                            }
-                                        }
-                                    }
-                                    Ok(Ok(_)) => continue,
-                                    Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                    Ok(Err(e)) if is_fatal_tun_io_error(&e) => {
-                                        fatal_fd_err = true;
+                        wr_res = async_fd.writable(), if has_pending_writes => {
+                            match wr_res {
+                                Ok(mut guard) => {
+                                    guard.clear_ready();
+                                    if !flush_tun_out_nonblocking(async_fd, &mut tun_out_queue, &mut tun_out_bytes) {
                                         break;
                                     }
-                                    Ok(Err(_)) => break,
-                                    Err(_would_block) => break,
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        Some(udp_framed) = udp_rx_chan.recv() => {
+                            push_tun_out_bounded(&mut tun_out_queue, &mut tun_out_bytes, udp_framed);
+                        }
+                        read_guard = async_fd.readable() => {
+                            match read_guard {
+                                Ok(mut guard) => {
+                                    let mut batch_pkts = 0usize;
+                                    loop {
+                                        if batch_pkts >= MAX_READ_BATCH_PACKETS {
+                                            break;
+                                        }
+                                        match guard.try_io(|inner| read_once_fd(inner.get_ref().as_raw_fd(), &mut read_buf)) {
+                                            Ok(Ok(n)) if n >= 20 => {
+                                                batch_pkts += 1;
+                                                if let Some(ip_pkt) = decode_tun_inbound_frame(&read_buf[..n]) {
+                                                    handle_incoming_ip_packet(
+                                                        ip_pkt,
+                                                        epoch,
+                                                        &mut iface,
+                                                        &mut device,
+                                                        &mut sockets,
+                                                        &mut tcp_sessions,
+                                                        &udp_state,
+                                                        &inbound_tag,
+                                                        want_sniff,
+                                                        &dispatcher,
+                                                        &dns_resolver,
+                                                        &dns_intercept_sem,
+                                                        &udp_tx_chan,
+                                                    );
+                                                    if device.rx_queue.len() >= 64 {
+                                                        let _ = iface.poll(smol_now(epoch), &mut device, &mut sockets);
+                                                    }
+                                                }
+                                            }
+                                            Ok(Ok(_)) => continue,
+                                            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                            Ok(Err(e)) if is_fatal_tun_io_error(&e) => {
+                                                fatal_fd_err = true;
+                                                break;
+                                            }
+                                            Ok(Err(_)) => break,
+                                            Err(_would_block) => break,
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    fatal_fd_err = true;
                                 }
                             }
                         }
-                        Err(_) => {
-                            fatal_fd_err = true;
+                        _ = tcp_wakeup.notified() => {}
+                        _ = async {
+                            match poll_delay {
+                                Some(d) => tokio::time::sleep(d).await,
+                                None => tokio::time::sleep(Duration::from_secs(5)).await,
+                            }
+                        } => {}
+                    }
+
+                    if fatal_fd_err {
+                        break;
+                    }
+                }
+                TunBackend::Packets(ep) => {
+                    let notified = ep.stack_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    if ep.is_closed() {
+                        break;
+                    }
+                    if let Some(pkt) = ep.stack_try_recv() {
+                        if let Some(ip_pkt) = decode_raw_ip_frame(&pkt) {
+                            handle_incoming_ip_packet(
+                                ip_pkt,
+                                epoch,
+                                &mut iface,
+                                &mut device,
+                                &mut sockets,
+                                &mut tcp_sessions,
+                                &udp_state,
+                                &inbound_tag,
+                                want_sniff,
+                                &dispatcher,
+                                &dns_resolver,
+                                &dns_intercept_sem,
+                                &udp_tx_chan,
+                            );
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            Some(udp_pkt) = udp_rx_chan.recv() => {
+                                ep.stack_send(udp_pkt);
+                            }
+                            () = &mut notified => {
+                                if ep.is_closed() {
+                                    break;
+                                }
+                            }
+                            _ = tcp_wakeup.notified() => {}
+                            _ = async {
+                                match poll_delay {
+                                    Some(d) => tokio::time::sleep(d).await,
+                                    None => tokio::time::sleep(Duration::from_secs(5)).await,
+                                }
+                            } => {}
                         }
                     }
                 }
-                _ = tcp_wakeup.notified() => {}
-                _ = async {
-                    match poll_delay {
-                        Some(d) => tokio::time::sleep(d).await,
-                        None => tokio::time::sleep(Duration::from_secs(5)).await,
-                    }
-                } => {}
-            }
-
-            if fatal_fd_err {
-                break;
             }
         }
 
@@ -718,14 +916,17 @@ async fn run_utun_event_loop(
         }
     }
 
-    // Clean teardown: abort all TCP & UDP tasks; dropping `async_fd` closes ONLY our duplicated fd!
+    // Clean teardown: abort all TCP & UDP tasks; close duplicated fd or mark PacketEndpoint closed!
     for entry in tcp_sessions {
         if let TcpSessionStage::Active { task_handle, .. } = entry.stage {
             task_handle.abort();
         }
     }
     udp_state.abort_all();
-    drop(async_fd);
+    match backend {
+        TunBackend::Fd(async_fd) => drop(async_fd),
+        TunBackend::Packets(ep) => ep.close(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,6 +948,7 @@ fn handle_incoming_ip_packet(
     // 1. Intercept IPv4 / IPv6 UDP packets directly before smoltcp!
     if let Some((src_sa, dst_sa, udp_payload)) = parse_udp_ip_packet(ip_pkt) {
         handle_incoming_udp(
+            ip_pkt,
             src_sa,
             dst_sa,
             udp_payload,
@@ -826,6 +1028,7 @@ fn prepare_for_incoming_syn(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_incoming_udp(
+    raw_ip_pkt: &[u8],
     src_sa: SocketAddr,
     dst_sa: SocketAddr,
     payload: &[u8],
@@ -851,9 +1054,11 @@ fn handle_incoming_udp(
             };
             let resolver_clone = Arc::clone(resolver);
             let disp_clone = Arc::clone(dispatcher);
+            let udp_state_dns = Arc::clone(udp_state);
             let tag_clone = inbound_tag.clone();
             let tx_clone = udp_tx_chan.clone();
             let query_vec = payload.to_vec();
+            let orig_ip_vec = raw_ip_pkt.to_vec();
 
             tokio::spawn(async move {
                 let _permit = dns_permit;
@@ -861,8 +1066,7 @@ fn handle_incoming_udp(
                     .exchange_raw_dns_query_with_fallback(&query_vec, Some(dst_sa))
                     .await
                 {
-                    if let Some(framed) =
-                        build_framed_udp_ip_packet(dst_sa, src_sa, &dns_resp, next_ip_id())
+                    if let Some(framed) = udp_state_dns.build_udp_egress(dst_sa, src_sa, &dns_resp)
                     {
                         let _ = tx_clone.send(framed).await;
                     }
@@ -876,18 +1080,34 @@ fn handle_incoming_udp(
                     sniffed_protocol: None,
                     source_addr: Some(src_sa),
                 };
-                if let Ok((dgram, dst_target)) = disp_clone.dispatch_datagram(ctx).await
-                    && dgram.send_to(&query_vec, &dst_target).await.is_ok()
-                {
-                    let mut rbuf = vec![0u8; 4096];
-                    if let Ok(Ok((n, _))) =
-                        tokio::time::timeout(Duration::from_secs(5), dgram.recv_from(&mut rbuf))
+                match disp_clone.dispatch_datagram(ctx).await {
+                    Ok((dgram, dst_target)) => {
+                        if dgram.send_to(&query_vec, &dst_target).await.is_ok() {
+                            let mut rbuf = vec![0u8; 4096];
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                dgram.recv_from(&mut rbuf),
+                            )
                             .await
-                        && let Some(framed) =
-                            build_framed_udp_ip_packet(dst_sa, src_sa, &rbuf[..n], next_ip_id())
-                    {
-                        let _ = tx_clone.send(framed).await;
+                            {
+                                Ok(Ok((n, _))) => {
+                                    if let Some(framed) =
+                                        udp_state_dns.build_udp_egress(dst_sa, src_sa, &rbuf[..n])
+                                    {
+                                        let _ = tx_clone.send(framed).await;
+                                    }
+                                }
+                                Ok(Err(ScError::Blocked)) => {
+                                    udp_state_dns.emit_icmp_reject(&orig_ip_vec, &tx_clone);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
+                    Err(ScError::Blocked) => {
+                        udp_state_dns.emit_icmp_reject(&orig_ip_vec, &tx_clone);
+                    }
+                    Err(_) => {}
                 }
             });
             return;
@@ -950,6 +1170,7 @@ fn handle_incoming_udp(
 
     let actor_task = spawn_udp_flow_task(
         flow_id,
+        raw_ip_pkt.to_vec(),
         src_sa,
         dst_sa,
         inbound_tag.clone(),
@@ -978,6 +1199,7 @@ fn handle_incoming_udp(
 #[allow(clippy::too_many_arguments)]
 fn spawn_udp_flow_task(
     flow_id: u64,
+    first_raw_ip_pkt: Vec<u8>,
     src_sa: SocketAddr,
     first_dst_sa: SocketAddr,
     inbound_tag: Option<String>,
@@ -1046,12 +1268,17 @@ fn spawn_udp_flow_task(
 
         let (dgram, effective_target) = match dispatcher.dispatch_datagram(ctx).await {
             Ok(pair) => pair,
-            Err(_) => {
+            Err(err) => {
+                if matches!(err, ScError::Blocked) {
+                    udp_state.emit_icmp_reject(&first_raw_ip_pkt, &udp_tx_chan);
+                }
                 udp_state.record_rejected(src_sa, first_dst_sa);
                 udp_state.remove_flow_if_id(src_sa, flow_id);
                 return;
             }
         };
+
+        let trigger_ip_slot = Mutex::new(Some(first_raw_ip_pkt));
 
         let uplink_loop = async {
             for (pkt, pkt_target) in pending_pkts.drain(..) {
@@ -1085,7 +1312,10 @@ fn spawn_udp_flow_task(
             let mut rbuf = vec![0u8; UDP_RECV_BUF_BYTES];
             loop {
                 let (n, from_target) = dgram.recv_from(&mut rbuf).await?;
-                has_ever_received.store(true, Ordering::Relaxed);
+                if !has_ever_received.swap(true, Ordering::Relaxed) {
+                    // Release the initial triggering L3 packet buffer once live UDP traffic flows.
+                    let _ = trigger_ip_slot.lock().take();
+                }
                 last_active_ms.store(monotonic_ms(), Ordering::Relaxed);
 
                 let reply_src_sa = resolve_full_cone_reply_src(
@@ -1095,7 +1325,7 @@ fn spawn_udp_flow_task(
                     &from_target,
                 );
                 if let Some(framed) =
-                    build_framed_udp_ip_packet(reply_src_sa, src_sa, &rbuf[..n], next_ip_id())
+                    udp_state.build_udp_egress(reply_src_sa, src_sa, &rbuf[..n])
                     && udp_tx_chan.send(framed).await.is_err()
                 {
                     return Ok::<(), ScError>(());
@@ -1110,6 +1340,9 @@ fn spawn_udp_flow_task(
 
         if blocked {
             udp_state.record_rejected(src_sa, first_dst_sa);
+            if let Some(orig_ip) = trigger_ip_slot.lock().take() {
+                udp_state.emit_icmp_reject(&orig_ip, &udp_tx_chan);
+            }
         }
         udp_state.remove_flow_if_id(src_sa, flow_id);
     })
@@ -2044,10 +2277,21 @@ fn skip_ipv6_ext_headers(ip_pkt: &[u8]) -> Option<(u8, usize)> {
     Some((next_hdr, offset))
 }
 
-/// Build a platform-framed (`[0,0,0,2]` / `[0,0,0,30]` on Darwin `utun`, raw L3 on Linux/Android)
-/// IPv4/IPv6 UDP packet.
-#[cfg(target_vendor = "apple")]
-fn build_framed_udp_ip_packet(
+/// Build a single-alloc Darwin `utun`-framed (`[0,0,0,2]` / `[0,0,0,30]`) or raw L3 IPv4/IPv6 UDP packet.
+fn build_egress_udp_ip_packet(
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    ip_id: u16,
+    darwin_framing: bool,
+) -> Option<Vec<u8>> {
+    if !darwin_framing {
+        return build_udp_ip_packet(src, dst, payload, ip_id);
+    }
+    build_darwin_framed_udp_ip_packet(src, dst, payload, ip_id)
+}
+
+fn build_darwin_framed_udp_ip_packet(
     src: SocketAddr,
     dst: SocketAddr,
     payload: &[u8],
@@ -2119,17 +2363,6 @@ fn build_framed_udp_ip_packet(
 }
 
 /// Build a valid RFC 791 / RFC 8200 + RFC 768 checksummed IPv4 or IPv6 UDP packet (without 4-byte utun header).
-#[cfg(not(target_vendor = "apple"))]
-#[inline]
-fn build_framed_udp_ip_packet(
-    src: SocketAddr,
-    dst: SocketAddr,
-    payload: &[u8],
-    ip_id: u16,
-) -> Option<Vec<u8>> {
-    build_udp_ip_packet(src, dst, payload, ip_id)
-}
-
 pub fn build_udp_ip_packet(
     src: SocketAddr,
     dst: SocketAddr,

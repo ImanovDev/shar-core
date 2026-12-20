@@ -54,6 +54,8 @@ cat > "$STAGE/headers/SharCore.h" <<'EOF'
 #define SHAR_CORE_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,11 +63,50 @@ extern "C" {
 
 typedef bool (*sc_protector_fn)(int fd, void *ctx);
 
+typedef struct ScPacketEndpoint ScPacketEndpoint;
+
+typedef enum ScPacketStatus {
+    SC_PACKET_OK = 0,
+    SC_PACKET_EMPTY = 1,
+    SC_PACKET_FULL = 2,
+    SC_PACKET_CLOSED = 3,
+    SC_PACKET_INVALID = 4,
+    SC_PACKET_TOO_LARGE = 5,
+    SC_PACKET_BUFFER_TOO_SMALL = 6
+} ScPacketStatus;
+
 char *sc_engine_invoke(const char *request_json);
 void sc_engine_free_str(char *ptr);
 void sc_engine_register_protector(sc_protector_fn cb, void *ctx);
 void sc_engine_set_dns(const char *endpoint);
 void sc_engine_reset_dns(void);
+
+bool sc_engine_start_with_packets(
+    const char *config_json,
+    size_t config_len,
+    const char *tun_tag,
+    size_t max_packets,
+    size_t max_bytes,
+    ScPacketEndpoint **out_endpoint,
+    char **out_error
+);
+void sc_engine_stop(void);
+
+int32_t sc_packet_send(
+    const ScPacketEndpoint *endpoint,
+    const uint8_t *packet,
+    size_t len
+);
+int32_t sc_packet_recv(
+    const ScPacketEndpoint *endpoint,
+    uint8_t *buffer,
+    size_t capacity,
+    size_t *out_len,
+    uint32_t timeout_ms
+);
+uint64_t sc_packet_output_dropped(const ScPacketEndpoint *endpoint);
+void sc_packet_close(const ScPacketEndpoint *endpoint);
+void sc_packet_free(ScPacketEndpoint *endpoint);
 
 #ifdef __cplusplus
 }

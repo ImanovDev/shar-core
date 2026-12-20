@@ -1649,6 +1649,14 @@ async fn test_utun_multi_packet_quic_initial_full_cone_rejected_and_dns_leak_gua
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
+    let icmp_reject_frame = utun_peer_read(&peer_async).await;
+    assert_eq!(&icmp_reject_frame[..4], &DARWIN_UTUN_AF_INET);
+    assert!(
+        sc_tun::icmp_reject::verify_ipv4_icmp_checksums(&icmp_reject_frame[4..]),
+        "blocked QUIC UDP flow must receive valid ICMPv4 Administratively Prohibited"
+    );
+    assert_eq!(icmp_reject_frame[24], 3);
+    assert_eq!(icmp_reject_frame[25], 13);
 
     // Send 8 retry waves on the same `(blocked_cli_sa, blocked_dst_sa)` within the 4s window:
     for wave in 0..8u16 {
