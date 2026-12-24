@@ -6,6 +6,15 @@ Designed from the ground up for constrained mobile sandboxes — Apple's `NEPack
 
 ---
 
+## Official Reference App
+
+- **Application**: **Halal Filter** ([halal-app.dev](https://halal-app.dev))
+- **Publisher**: Elevate Talent LLC
+- **Apple Bundle ID**: `com.elevatetalent.halalfilter` (App Store ID: `6843917837`)
+- **Status**: Official, maintainer-authorized first-party client built on `SharCore` (`v0.2.0+`).
+
+---
+
 ## Highlights
 
 - **Protocols (`sc-proto`)**:
